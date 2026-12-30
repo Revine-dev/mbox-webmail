@@ -1,3 +1,6 @@
+//! MailVault (`mbox-webmail`) entry point, configuration parser, and Axum HTTP server.
+
+mod brands;
 mod db;
 mod mbox;
 mod web;
@@ -17,6 +20,7 @@ struct Config {
     host: String,
     port: u16,
     basic_auth: Option<(String, String)>,
+    fetch_logos: bool,
 }
 
 fn parse_config() -> (bool, Config) {
@@ -28,6 +32,9 @@ fn parse_config() -> (bool, Config) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8080);
+    let mut fetch_logos = std::env::var("OFFLINE_LOGOS")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
 
     let mut healthcheck = false;
     let mut args = std::env::args().skip(1);
@@ -61,6 +68,7 @@ fn parse_config() -> (bool, Config) {
                     }
                 }
             }
+            "--offline-logos" => fetch_logos = false,
             _ => {}
         }
     }
@@ -91,6 +99,7 @@ fn parse_config() -> (bool, Config) {
             host,
             port,
             basic_auth,
+            fetch_logos,
         },
     )
 }
@@ -174,6 +183,9 @@ async fn main() {
         db_path: cfg.db_path.clone(),
         indexing: AtomicBool::new(false),
         basic_auth: cfg.basic_auth,
+        fetch_logos: cfg.fetch_logos,
+        csrf_token: web::generate_csrf_token(),
+        logo_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     let roots = vec![cfg.mbox_path.clone(), cfg.upload_dir.clone()];

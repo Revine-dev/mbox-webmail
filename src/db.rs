@@ -1,4 +1,8 @@
-use crate::mbox::{discover_mbox_files, parse_for_index, read_raw_slice, scan_mbox_offsets};
+//! SQLite FTS5 indexing, Gmail-style query parsing, user flags, and logo cache storage.
+
+use crate::mbox::{
+    discover_mbox_files, parse_for_index_with_custom, read_raw_slice, scan_mbox_offsets,
+};
 use chrono::NaiveDate;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -8,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tracing::{info, warn};
 
+/// Compact mailbox row returned by [`list_messages`] for list views.
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     pub id: i64,
@@ -20,10 +25,12 @@ pub struct MessageRow {
     pub has_attachments: bool,
     pub is_starred: bool,
     pub is_spam: bool,
+    pub auth_verified: bool,
     pub spam_reason: String,
     pub mbox_length: u64,
 }
 
+/// On-disk `.mbox` slice pointer and effective folder/security flags for a single message.
 #[derive(Debug, Clone)]
 pub struct MessageLocation {
     pub id: i64,
@@ -31,12 +38,14 @@ pub struct MessageLocation {
     pub thread_key: String,
     pub is_starred: bool,
     pub is_spam: bool,
+    pub auth_verified: bool,
     pub spam_reason: String,
     pub source_file: String,
     pub mbox_offset: u64,
     pub mbox_length: u64,
 }
 
+/// Summary entry for a message within a conversation thread (`thread_key`).
 #[derive(Debug, Clone)]
 pub struct ThreadItem {
     pub id: i64,
@@ -46,21 +55,35 @@ pub struct ThreadItem {
     pub date_str: String,
 }
 
+/// Per-folder and archive totals used across navigation badges and `/health`.
 #[derive(Debug, Default, Clone)]
 pub struct FolderCounts {
     pub inbox: i64,
     pub sent: i64,
+    pub archive: i64,
     pub starred: i64,
     pub spam: i64,
+    pub trash: i64,
     pub all: i64,
+    pub archives: i64,
 }
 
+/// Cached company logo payload (or negative cache marker when `data` is empty).
+#[derive(Debug, Clone)]
+pub struct CachedLogo {
+    pub content_type: String,
+    pub data: Vec<u8>,
+    pub fetched_at: i64,
+}
+
+/// Autocomplete suggestion payload returned by `/api/suggest`.
 #[derive(Debug, Serialize)]
 pub struct SuggestResponse {
     pub contacts: Vec<String>,
     pub messages: Vec<SuggestMessage>,
 }
 
+/// Matching message preview entry within [`SuggestResponse`].
 #[derive(Debug, Serialize)]
 pub struct SuggestMessage {
     pub id: i64,
@@ -70,6 +93,7 @@ pub struct SuggestMessage {
     pub folder: String,
 }
 
+/// Initialize the SQLite schema, FTS5 virtual table, and forward migrations.
 pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -92,8 +116,12 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(Result::ok)
             .collect();
-        if !cols.contains("attachment_names") || !cols.contains("msg_uid") || !cols.contains("is_spam") {
-            info!("Upgrading SQLite schema (search + flags + threads + spam detection)");
+        if !cols.contains("attachment_names")
+            || !cols.contains("msg_uid")
+            || !cols.contains("is_spam")
+            || !cols.contains("auth_verified")
+        {
+            info!("Upgrading SQLite schema (search + flags + threads + spam/auth verification)");
             conn.execute_batch(
                 "
                 DROP TABLE IF EXISTS messages_fts;
@@ -121,6 +149,28 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             folder_override TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS archive_names (
+            path TEXT PRIMARY KEY,
+            custom_name TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS logo_cache (
+            domain TEXT PRIMARY KEY,
+            content_type TEXT NOT NULL,
+            data BLOB NOT NULL,
+            fetched_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS custom_logo_domains (
+            domain TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
             msg_uid TEXT NOT NULL,
@@ -136,6 +186,7 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             has_attachments INTEGER NOT NULL DEFAULT 0,
             attachment_names TEXT NOT NULL DEFAULT '',
             is_spam INTEGER NOT NULL DEFAULT 0,
+            auth_verified INTEGER NOT NULL DEFAULT 0,
             spam_reason TEXT NOT NULL DEFAULT '',
             source_file TEXT NOT NULL,
             mbox_offset INTEGER NOT NULL,
@@ -168,6 +219,22 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             ALTER TABLE user_flags ADD COLUMN folder_override TEXT;
             DELETE FROM indexed_files;
             ",
+        )?;
+    }
+
+    let cur_ver: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'classifier_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if cur_ver.as_deref() != Some("4") {
+        info!("Classifier upgraded (v4) — scheduling background reindex");
+        conn.execute("DELETE FROM indexed_files", [])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('classifier_version', '4')",
+            [],
         )?;
     }
 
@@ -224,6 +291,7 @@ pub fn rebuild_index(
     mbox_roots: &[PathBuf],
 ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     init_schema(db_path)?;
+    let custom_domains = list_custom_logo_domain_set(db_path).unwrap_or_default();
     let files = collect_all_mbox_files(mbox_roots)?;
 
     let mut conn = Connection::open(db_path)?;
@@ -239,8 +307,8 @@ pub fn rebuild_index(
     {
         let mut insert_msg = tx.prepare(
             "INSERT INTO messages
-             (msg_uid, folder, subject, thread_key, sender, recipients, date_str, ts, snippet, body_text, has_attachments, attachment_names, is_spam, spam_reason, source_file, mbox_offset, mbox_length)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             (msg_uid, folder, subject, thread_key, sender, recipients, date_str, ts, snippet, body_text, has_attachments, attachment_names, is_spam, auth_verified, spam_reason, source_file, mbox_offset, mbox_length)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )?;
         let mut insert_flag = tx.prepare(
             "INSERT OR IGNORE INTO user_flags (msg_uid, is_starred) VALUES (?1, ?2)",
@@ -269,7 +337,8 @@ pub fn rebuild_index(
                         return Ok(());
                     }
                 };
-                let parsed = parse_for_index(&raw, &path_str, offset, length);
+                let parsed =
+                    parse_for_index_with_custom(&raw, &path_str, offset, length, &custom_domains);
                 if parsed.folder == "inbox" {
                     inbox_count += 1;
                 } else {
@@ -290,6 +359,7 @@ pub fn rebuild_index(
                     parsed.has_attachments as i64,
                     parsed.attachment_names,
                     parsed.is_spam as i64,
+                    parsed.auth_verified as i64,
                     parsed.spam_reason,
                     parsed.source_file,
                     parsed.mbox_offset as i64,
@@ -323,6 +393,7 @@ pub fn rebuild_index(
     Ok((inbox_count, sent_count))
 }
 
+/// Compute effective message counts per mailbox folder and archive count.
 pub fn get_counts(db_path: &Path) -> rusqlite::Result<FolderCounts> {
     let conn = Connection::open(db_path)?;
     let mut stmt = conn.prepare(
@@ -343,8 +414,15 @@ pub fn get_counts(db_path: &Path) -> rusqlite::Result<FolderCounts> {
                 counts.sent = row.1;
                 counts.all += row.1;
             }
+            "archive" => {
+                counts.archive = row.1;
+                counts.all += row.1;
+            }
             "spam" => {
                 counts.spam = row.1;
+            }
+            "trash" => {
+                counts.trash = row.1;
             }
             _ => {
                 counts.all += row.1;
@@ -352,11 +430,61 @@ pub fn get_counts(db_path: &Path) -> rusqlite::Result<FolderCounts> {
         }
     }
     counts.starred = conn.query_row(
-        "SELECT COUNT(*) FROM messages m JOIN user_flags u ON u.msg_uid = m.msg_uid WHERE u.is_starred = 1",
+        "SELECT COUNT(*)
+         FROM messages m
+         JOIN user_flags u ON u.msg_uid = m.msg_uid
+         WHERE u.is_starred = 1
+           AND COALESCE(u.folder_override, m.folder) != 'trash'",
         [],
         |r| r.get(0),
     )?;
+    counts.archives = conn.query_row("SELECT COUNT(*) FROM indexed_files", [], |r| r.get(0))?;
     Ok(counts)
+}
+
+/// Remove all indexed messages and file metadata for a deleted `.mbox` archive.
+pub fn remove_indexed_file(db_path: &Path, source_file: &str) -> rusqlite::Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let removed = tx.execute("DELETE FROM messages WHERE source_file = ?1", params![source_file])?;
+    tx.execute("DELETE FROM indexed_files WHERE path = ?1", params![source_file])?;
+    tx.execute("DELETE FROM archive_names WHERE path = ?1", params![source_file])?;
+    tx.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Store a custom display name for an archive.
+pub fn set_archive_alias(db_path: &Path, path: &str, custom_name: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open(db_path)?;
+    conn.execute(
+        "INSERT INTO archive_names (path, custom_name) VALUES (?1, ?2)
+         ON CONFLICT(path) DO UPDATE SET custom_name = excluded.custom_name",
+        params![path, custom_name],
+    )?;
+    Ok(())
+}
+
+/// Return custom display names keyed by archive file path.
+pub fn get_archive_aliases(db_path: &Path) -> rusqlite::Result<HashMap<String, String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT path, custom_name FROM archive_names")?;
+    let map = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(map)
+}
+
+/// Return indexed message counts keyed by `source_file` path.
+pub fn get_file_message_counts(db_path: &Path) -> rusqlite::Result<HashMap<String, i64>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT source_file, COUNT(*) FROM messages GROUP BY source_file")?;
+    let map = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(map)
 }
 
 // ---------- Gmail Search Operator Parser ----------
@@ -364,17 +492,26 @@ pub fn get_counts(db_path: &Path) -> rusqlite::Result<FolderCounts> {
 #[derive(Debug, Default)]
 struct ParsedSearch {
     from: Vec<String>,
+    not_from: Vec<String>,
     to: Vec<String>,
+    not_to: Vec<String>,
     subject: Vec<String>,
+    not_subject: Vec<String>,
     filename: Vec<String>,
+    not_filename: Vec<String>,
+    ext: Vec<String>,
+    not_ext: Vec<String>,
     after_ts: Option<i64>,
     before_ts: Option<i64>,
-    has_attachment: bool,
+    has_attachment: Option<bool>,
     larger_bytes: Option<i64>,
     smaller_bytes: Option<i64>,
     in_folder: Option<String>,
+    not_in_folder: Vec<String>,
     is_starred: Option<bool>,
     is_spam: Option<bool>,
+    is_suspicious: Option<bool>,
+    is_verified: Option<bool>,
     excludes: Vec<String>,
     keywords: Vec<String>,
 }
@@ -451,91 +588,181 @@ fn parse_size_bytes(raw: &str) -> Option<i64> {
     Some((val * mult) as i64)
 }
 
+fn apply_search_operator(ps: &mut ParsedSearch, op_lc: &str, val: &str, negated: bool) -> bool {
+    match op_lc {
+        "from" => {
+            if negated {
+                ps.not_from.push(val.to_lowercase());
+            } else {
+                ps.from.push(val.to_lowercase());
+            }
+            true
+        }
+        "to" => {
+            if negated {
+                ps.not_to.push(val.to_lowercase());
+            } else {
+                ps.to.push(val.to_lowercase());
+            }
+            true
+        }
+        "subject" => {
+            if negated {
+                ps.not_subject.push(val.to_lowercase());
+            } else {
+                ps.subject.push(val.to_lowercase());
+            }
+            true
+        }
+        "filename" => {
+            if negated {
+                ps.not_filename.push(val.to_lowercase());
+            } else {
+                ps.filename.push(val.to_lowercase());
+            }
+            true
+        }
+        "ext" | "filetype" => {
+            let clean = val
+                .trim()
+                .trim_start_matches('.')
+                .replace(['%', '_'], "")
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                return false;
+            }
+            if negated {
+                ps.not_ext.push(clean);
+            } else {
+                ps.ext.push(clean);
+            }
+            true
+        }
+        "after" if !negated => {
+            if let Some(ts) = parse_date_ts(val, false) {
+                ps.after_ts = Some(ts);
+                true
+            } else {
+                false
+            }
+        }
+        "before" if !negated => {
+            if let Some(ts) = parse_date_ts(val, true) {
+                ps.before_ts = Some(ts);
+                true
+            } else {
+                false
+            }
+        }
+        "has" => {
+            if val.eq_ignore_ascii_case("attachment") || val.eq_ignore_ascii_case("attachments") {
+                ps.has_attachment = Some(!negated);
+                true
+            } else {
+                false
+            }
+        }
+        "larger" | "size" if !negated => {
+            if let Some(b) = parse_size_bytes(val) {
+                ps.larger_bytes = Some(b);
+                true
+            } else {
+                false
+            }
+        }
+        "smaller" if !negated => {
+            if let Some(b) = parse_size_bytes(val) {
+                ps.smaller_bytes = Some(b);
+                true
+            } else {
+                false
+            }
+        }
+        "in" => {
+            let f = match val.to_ascii_lowercase().as_str() {
+                "archived" => "archive".to_string(),
+                "trashed" => "trash".to_string(),
+                other => other.to_string(),
+            };
+            if matches!(
+                f.as_str(),
+                "inbox" | "sent" | "archive" | "all" | "starred" | "spam" | "trash"
+            ) {
+                if negated {
+                    ps.not_in_folder.push(f);
+                } else {
+                    ps.in_folder = Some(f);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        "is" => match val.to_ascii_lowercase().as_str() {
+            "starred" => {
+                ps.is_starred = Some(!negated);
+                true
+            }
+            "spam" => {
+                ps.is_spam = Some(!negated);
+                true
+            }
+            "suspicious" | "suspcious" => {
+                ps.is_suspicious = Some(!negated);
+                true
+            }
+            "verified" => {
+                ps.is_verified = Some(!negated);
+                true
+            }
+            "unverified" => {
+                ps.is_verified = Some(negated);
+                true
+            }
+            "archived" | "archive" => {
+                if negated {
+                    ps.not_in_folder.push("archive".to_string());
+                } else {
+                    ps.in_folder = Some("archive".to_string());
+                }
+                true
+            }
+            "trash" | "trashed" => {
+                if negated {
+                    ps.not_in_folder.push("trash".to_string());
+                } else {
+                    ps.in_folder = Some("trash".to_string());
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn parse_search_query(input: &str) -> ParsedSearch {
     let mut ps = ParsedSearch::default();
     for tok in tokenize_query(input) {
-        if let Some(rest) = tok.strip_prefix('-') {
-            let clean = unquote(rest);
+        let (negated, body) = match tok.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, tok.as_str()),
+        };
+
+        if let Some((op, val_raw)) = body.split_once(':') {
+            let op_lc = op.to_ascii_lowercase();
+            let val = unquote(val_raw);
+            if !val.is_empty() && apply_search_operator(&mut ps, &op_lc, &val, negated) {
+                continue;
+            }
+        }
+
+        if negated {
+            let clean = unquote(body);
             if !clean.is_empty() {
                 ps.excludes.push(clean.to_lowercase());
             }
             continue;
-        }
-
-        if let Some((op, val_raw)) = tok.split_once(':') {
-            let op_lc = op.to_ascii_lowercase();
-            let val = unquote(val_raw);
-            if !val.is_empty() {
-                match op_lc.as_str() {
-                    "from" => {
-                        ps.from.push(val.to_lowercase());
-                        continue;
-                    }
-                    "to" => {
-                        ps.to.push(val.to_lowercase());
-                        continue;
-                    }
-                    "subject" => {
-                        ps.subject.push(val.to_lowercase());
-                        continue;
-                    }
-                    "filename" => {
-                        ps.filename.push(val.to_lowercase());
-                        continue;
-                    }
-                    "after" => {
-                        if let Some(ts) = parse_date_ts(&val, false) {
-                            ps.after_ts = Some(ts);
-                            continue;
-                        }
-                    }
-                    "before" => {
-                        if let Some(ts) = parse_date_ts(&val, true) {
-                            ps.before_ts = Some(ts);
-                            continue;
-                        }
-                    }
-                    "has" => {
-                        if val.eq_ignore_ascii_case("attachment")
-                            || val.eq_ignore_ascii_case("attachments")
-                        {
-                            ps.has_attachment = true;
-                            continue;
-                        }
-                    }
-                    "larger" | "size" => {
-                        if let Some(b) = parse_size_bytes(&val) {
-                            ps.larger_bytes = Some(b);
-                            continue;
-                        }
-                    }
-                    "smaller" => {
-                        if let Some(b) = parse_size_bytes(&val) {
-                            ps.smaller_bytes = Some(b);
-                            continue;
-                        }
-                    }
-                    "in" => {
-                        let f = val.to_ascii_lowercase();
-                        if matches!(f.as_str(), "inbox" | "sent" | "all" | "starred" | "spam") {
-                            ps.in_folder = Some(f);
-                            continue;
-                        }
-                    }
-                    "is" => match val.to_ascii_lowercase().as_str() {
-                        "starred" => {
-                            ps.is_starred = Some(true);
-                            continue;
-                        }
-                        "spam" => {
-                            ps.is_spam = Some(true);
-                            continue;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
         }
 
         let clean = unquote(&tok);
@@ -554,6 +781,7 @@ fn build_fts_match(keywords: &[String]) -> String {
         .join(" ")
 }
 
+/// List paginated messages for `folder` matching an optional Gmail-style search `query`.
 pub fn list_messages(
     db_path: &Path,
     folder: &str,
@@ -579,36 +807,55 @@ pub fn list_messages(
     }
 
     match effective_folder {
-        "inbox" | "sent" | "spam" => {
+        "inbox" | "sent" | "archive" | "spam" | "trash" => {
             vals.push(SqlValue::Text(effective_folder.to_string()));
             wheres.push(format!("COALESCE(u.folder_override, m.folder) = ?{}", vals.len()));
         }
         "starred" => {
-            wheres.push("COALESCE(u.is_starred, 0) = 1".to_string());
+            wheres.push(
+                "COALESCE(u.is_starred, 0) = 1 AND COALESCE(u.folder_override, m.folder) != 'trash'"
+                    .to_string(),
+            );
         }
         _ => {
-            // Like Gmail / Proton Mail, "All Mail" excludes Spam unless explicitly queried via is:spam
-            if ps.is_spam != Some(true) {
-                wheres.push("COALESCE(u.folder_override, m.folder) != 'spam'".to_string());
+            // Like Gmail / Proton Mail, "All Mail" excludes Spam and Trash unless explicitly queried
+            if ps.is_spam != Some(true) && ps.is_suspicious != Some(true) {
+                wheres.push(
+                    "COALESCE(u.folder_override, m.folder) NOT IN ('spam', 'trash')".to_string(),
+                );
+            } else {
+                wheres.push("COALESCE(u.folder_override, m.folder) != 'trash'".to_string());
             }
         }
     }
 
-    for v in &ps.from {
-        vals.push(SqlValue::Text(format!("%{}%", v)));
-        wheres.push(format!("LOWER(m.sender) LIKE ?{}", vals.len()));
+    for (col, list, pos) in [
+        ("m.sender", &ps.from, true),
+        ("m.sender", &ps.not_from, false),
+        ("m.recipients", &ps.to, true),
+        ("m.recipients", &ps.not_to, false),
+        ("m.subject", &ps.subject, true),
+        ("m.subject", &ps.not_subject, false),
+        ("m.attachment_names", &ps.filename, true),
+        ("m.attachment_names", &ps.not_filename, false),
+    ] {
+        let cmp = if pos { "LIKE" } else { "NOT LIKE" };
+        for v in list {
+            vals.push(SqlValue::Text(format!("%{}%", v)));
+            wheres.push(format!("LOWER({col}) {cmp} ?{}", vals.len()));
+        }
     }
-    for v in &ps.to {
-        vals.push(SqlValue::Text(format!("%{}%", v)));
-        wheres.push(format!("LOWER(m.recipients) LIKE ?{}", vals.len()));
-    }
-    for v in &ps.subject {
-        vals.push(SqlValue::Text(format!("%{}%", v)));
-        wheres.push(format!("LOWER(m.subject) LIKE ?{}", vals.len()));
-    }
-    for v in &ps.filename {
-        vals.push(SqlValue::Text(format!("%{}%", v)));
-        wheres.push(format!("LOWER(m.attachment_names) LIKE ?{}", vals.len()));
+    for (list, pos) in [(&ps.ext, true), (&ps.not_ext, false)] {
+        for ext in list {
+            vals.push(SqlValue::Text(format!("%.{}", ext)));
+            let i1 = vals.len();
+            vals.push(SqlValue::Text(format!("%.{} %", ext)));
+            let i2 = vals.len();
+            let expr = format!(
+                "(LOWER(m.attachment_names) LIKE ?{i1} OR LOWER(m.attachment_names) LIKE ?{i2})"
+            );
+            wheres.push(if pos { expr } else { format!("NOT {expr}") });
+        }
     }
     if let Some(ts) = ps.after_ts {
         vals.push(SqlValue::Integer(ts));
@@ -618,8 +865,10 @@ pub fn list_messages(
         vals.push(SqlValue::Integer(ts));
         wheres.push(format!("m.ts <= ?{}", vals.len()));
     }
-    if ps.has_attachment {
-        wheres.push("m.has_attachments = 1".to_string());
+    match ps.has_attachment {
+        Some(true) => wheres.push("m.has_attachments = 1".to_string()),
+        Some(false) => wheres.push("m.has_attachments = 0".to_string()),
+        None => {}
     }
     if let Some(sz) = ps.larger_bytes {
         vals.push(SqlValue::Integer(sz));
@@ -629,11 +878,31 @@ pub fn list_messages(
         vals.push(SqlValue::Integer(sz));
         wheres.push(format!("m.mbox_length <= ?{}", vals.len()));
     }
-    if let Some(true) = ps.is_starred {
-        wheres.push("COALESCE(u.is_starred, 0) = 1".to_string());
+    for f in &ps.not_in_folder {
+        vals.push(SqlValue::Text(f.clone()));
+        wheres.push(format!("COALESCE(u.folder_override, m.folder) != ?{}", vals.len()));
     }
-    if let Some(true) = ps.is_spam {
-        wheres.push("(COALESCE(u.folder_override, m.folder) = 'spam' OR (m.is_spam = 1 AND COALESCE(u.folder_override, '') != 'inbox'))".to_string());
+    match ps.is_starred {
+        Some(true) => wheres.push("COALESCE(u.is_starred, 0) = 1".to_string()),
+        Some(false) => wheres.push("COALESCE(u.is_starred, 0) = 0".to_string()),
+        None => {}
+    }
+    match ps.is_verified {
+        Some(true) => wheres.push("m.auth_verified = 1".to_string()),
+        Some(false) => wheres.push("m.auth_verified = 0".to_string()),
+        None => {}
+    }
+    let spam_expr = "(COALESCE(u.folder_override, m.folder) = 'spam' OR (m.is_spam = 1 AND COALESCE(u.folder_override, '') NOT IN ('inbox', 'archive')))";
+    match ps.is_spam {
+        Some(true) => wheres.push(spam_expr.to_string()),
+        Some(false) => wheres.push(format!("NOT {spam_expr}")),
+        None => {}
+    }
+    let susp_expr = "(m.is_spam = 1 AND m.spam_reason != '' AND COALESCE(u.folder_override, '') NOT IN ('inbox', 'archive'))";
+    match ps.is_suspicious {
+        Some(true) => wheres.push(susp_expr.to_string()),
+        Some(false) => wheres.push(format!("NOT {susp_expr}")),
+        None => {}
     }
     for ex in &ps.excludes {
         vals.push(SqlValue::Text(format!("%{}%", ex)));
@@ -666,8 +935,9 @@ pub fn list_messages(
     let list_sql = format!(
         "SELECT m.id, COALESCE(u.folder_override, m.folder), m.subject, m.sender, m.recipients, m.date_str, m.snippet,
                 m.has_attachments, COALESCE(u.is_starred, 0),
-                CASE WHEN u.folder_override = 'inbox' THEN 0 WHEN u.folder_override = 'spam' THEN 1 ELSE m.is_spam END,
-                CASE WHEN u.folder_override = 'inbox' THEN '' WHEN u.folder_override = 'spam' AND m.spam_reason = '' THEN 'Manually moved to Spam' ELSE m.spam_reason END,
+                CASE WHEN u.folder_override IN ('inbox', 'archive') THEN 0 WHEN u.folder_override = 'spam' THEN 1 ELSE m.is_spam END,
+                m.auth_verified,
+                CASE WHEN u.folder_override IN ('inbox', 'archive') THEN '' WHEN u.folder_override = 'spam' AND m.spam_reason = '' THEN 'Manually moved to Spam' ELSE m.spam_reason END,
                 m.mbox_length
          FROM messages m
          {}
@@ -697,18 +967,21 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         has_attachments: r.get::<_, i64>(7)? != 0,
         is_starred: r.get::<_, i64>(8)? != 0,
         is_spam: r.get::<_, i64>(9)? != 0,
-        spam_reason: r.get(10)?,
-        mbox_length: r.get::<_, i64>(11)? as u64,
+        auth_verified: r.get::<_, i64>(10)? != 0,
+        spam_reason: r.get(11)?,
+        mbox_length: r.get::<_, i64>(12)? as u64,
     })
 }
 
+/// Fetch the on-disk `.mbox` offset and effective flags for message `id`.
 pub fn get_message_location(db_path: &Path, id: i64) -> rusqlite::Result<Option<MessageLocation>> {
     let conn = Connection::open(db_path)?;
     conn.query_row(
         "SELECT m.id, COALESCE(u.folder_override, m.folder), m.thread_key,
                 COALESCE(u.is_starred, 0),
-                CASE WHEN u.folder_override = 'inbox' THEN 0 WHEN u.folder_override = 'spam' THEN 1 ELSE m.is_spam END,
-                CASE WHEN u.folder_override = 'inbox' THEN '' WHEN u.folder_override = 'spam' AND m.spam_reason = '' THEN 'Manually moved to Spam' ELSE m.spam_reason END,
+                CASE WHEN u.folder_override IN ('inbox', 'archive') THEN 0 WHEN u.folder_override = 'spam' THEN 1 ELSE m.is_spam END,
+                m.auth_verified,
+                CASE WHEN u.folder_override IN ('inbox', 'archive') THEN '' WHEN u.folder_override = 'spam' AND m.spam_reason = '' THEN 'Manually moved to Spam' ELSE m.spam_reason END,
                 m.source_file, m.mbox_offset, m.mbox_length
          FROM messages m
          LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
@@ -721,16 +994,18 @@ pub fn get_message_location(db_path: &Path, id: i64) -> rusqlite::Result<Option<
                 thread_key: r.get(2)?,
                 is_starred: r.get::<_, i64>(3)? != 0,
                 is_spam: r.get::<_, i64>(4)? != 0,
-                spam_reason: r.get(5)?,
-                source_file: r.get(6)?,
-                mbox_offset: r.get::<_, i64>(7)? as u64,
-                mbox_length: r.get::<_, i64>(8)? as u64,
+                auth_verified: r.get::<_, i64>(5)? != 0,
+                spam_reason: r.get(6)?,
+                source_file: r.get(7)?,
+                mbox_offset: r.get::<_, i64>(8)? as u64,
+                mbox_length: r.get::<_, i64>(9)? as u64,
             })
         },
     )
     .optional()
 }
 
+/// Return up to 25 chronologically ordered messages belonging to `thread_key`.
 pub fn get_thread_messages(
     db_path: &Path,
     thread_key: &str,
@@ -740,10 +1015,11 @@ pub fn get_thread_messages(
     }
     let conn = Connection::open(db_path)?;
     let mut stmt = conn.prepare(
-        "SELECT id, folder, sender, subject, date_str
-         FROM messages
-         WHERE thread_key = ?1
-         ORDER BY ts ASC
+        "SELECT m.id, COALESCE(u.folder_override, m.folder), m.sender, m.subject, m.date_str
+         FROM messages m
+         LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+         WHERE m.thread_key = ?1
+         ORDER BY m.ts ASC
          LIMIT 25",
     )?;
     let rows = stmt
@@ -760,6 +1036,7 @@ pub fn get_thread_messages(
     Ok(rows)
 }
 
+/// Toggle the persistent star flag for message `id`, returning the updated state.
 pub fn toggle_star(db_path: &Path, id: i64) -> rusqlite::Result<Option<bool>> {
     let conn = Connection::open(db_path)?;
     let uid: Option<String> = conn
@@ -787,30 +1064,104 @@ pub fn toggle_star(db_path: &Path, id: i64) -> rusqlite::Result<Option<bool>> {
     Ok(Some(next == 1))
 }
 
-/// Move a message between `inbox` and `spam` (persisted across reindexes via `user_flags.folder_override`).
+/// Move a message between folders (`inbox`, `archive`, `spam`, `trash`, or `restore` to clear override).
 pub fn set_folder_override(
     db_path: &Path,
     id: i64,
     folder: &str,
 ) -> rusqlite::Result<Option<String>> {
-    if !matches!(folder, "inbox" | "spam") {
+    if !matches!(folder, "inbox" | "archive" | "spam" | "trash" | "restore") {
         return Ok(None);
     }
     let conn = Connection::open(db_path)?;
-    let uid: Option<String> = conn
-        .query_row("SELECT msg_uid FROM messages WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT msg_uid, folder FROM messages WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
-    let Some(uid) = uid else {
+    let Some((uid, orig_folder)) = row else {
         return Ok(None);
     };
+    if folder == "restore" {
+        conn.execute(
+            "UPDATE user_flags SET folder_override = NULL WHERE msg_uid = ?1",
+            params![uid],
+        )?;
+        return Ok(Some(orig_folder));
+    }
     conn.execute(
         "INSERT INTO user_flags (msg_uid, is_starred, folder_override) VALUES (?1, 0, ?2)
          ON CONFLICT(msg_uid) DO UPDATE SET folder_override = excluded.folder_override",
         params![uid, folder],
     )?;
     Ok(Some(folder.to_string()))
+}
+
+/// Apply a bulk action (`star`, `unstar`, `archive`, `inbox`, `spam`, `trash`, or `restore`)
+/// across multiple message IDs inside a single SQLite transaction.
+pub fn batch_update_messages(
+    db_path: &Path,
+    ids: &[i64],
+    action: &str,
+) -> rusqlite::Result<Option<usize>> {
+    if ids.is_empty()
+        || !matches!(
+            action,
+            "star" | "unstar" | "archive" | "inbox" | "spam" | "trash" | "restore"
+        )
+    {
+        return Ok(None);
+    }
+
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let mut updated = 0usize;
+
+    {
+        let mut find_uid = tx.prepare_cached("SELECT msg_uid FROM messages WHERE id = ?1")?;
+        let mut set_star = tx.prepare_cached(
+            "INSERT INTO user_flags (msg_uid, is_starred) VALUES (?1, ?2)
+             ON CONFLICT(msg_uid) DO UPDATE SET is_starred = excluded.is_starred",
+        )?;
+        let mut set_folder = tx.prepare_cached(
+            "INSERT INTO user_flags (msg_uid, is_starred, folder_override) VALUES (?1, 0, ?2)
+             ON CONFLICT(msg_uid) DO UPDATE SET folder_override = excluded.folder_override",
+        )?;
+        let mut clear_folder =
+            tx.prepare_cached("UPDATE user_flags SET folder_override = NULL WHERE msg_uid = ?1")?;
+
+        let mut seen = HashSet::new();
+        for &id in ids.iter().take(500) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(uid): Option<String> =
+                find_uid.query_row(params![id], |r| r.get(0)).optional()?
+            else {
+                continue;
+            };
+            match action {
+                "star" => {
+                    set_star.execute(params![uid, 1i64])?;
+                }
+                "unstar" => {
+                    set_star.execute(params![uid, 0i64])?;
+                }
+                "restore" => {
+                    clear_folder.execute(params![uid])?;
+                }
+                folder => {
+                    set_folder.execute(params![uid, folder])?;
+                }
+            }
+            updated += 1;
+        }
+    }
+
+    tx.commit()?;
+    Ok(Some(updated))
 }
 
 /// Fast autocomplete suggestions for Gmail-like search bar (contacts + matching messages).
@@ -872,10 +1223,12 @@ pub fn suggest(db_path: &Path, query: &str) -> rusqlite::Result<SuggestResponse>
     if !fts_terms.is_empty() {
         let fts_q = fts_terms.join(" ");
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.subject, m.sender, m.date_str, m.folder
+            "SELECT m.id, m.subject, m.sender, m.date_str, COALESCE(u.folder_override, m.folder)
              FROM messages_fts f
              JOIN messages m ON m.id = f.rowid
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
              WHERE messages_fts MATCH ?1
+               AND COALESCE(u.folder_override, m.folder) != 'trash'
              ORDER BY m.ts DESC
              LIMIT 4",
         )?;
@@ -894,4 +1247,141 @@ pub fn suggest(db_path: &Path, query: &str) -> rusqlite::Result<SuggestResponse>
     }
 
     Ok(SuggestResponse { contacts, messages })
+}
+
+/// Retrieve a cached company logo (or negative miss record) by registrable `domain`.
+pub fn get_cached_logo(db_path: &Path, domain: &str) -> rusqlite::Result<Option<CachedLogo>> {
+    let conn = Connection::open(db_path)?;
+    conn.query_row(
+        "SELECT content_type, data, fetched_at FROM logo_cache WHERE domain = ?1",
+        params![domain],
+        |r| {
+            Ok(CachedLogo {
+                content_type: r.get(0)?,
+                data: r.get(1)?,
+                fetched_at: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Insert or refresh a cached company logo (or negative miss entry when `data` is empty).
+pub fn put_cached_logo(
+    db_path: &Path,
+    domain: &str,
+    content_type: &str,
+    data: &[u8],
+) -> rusqlite::Result<()> {
+    let conn = Connection::open(db_path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO logo_cache (domain, content_type, data, fetched_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(domain) DO UPDATE SET
+           content_type = excluded.content_type,
+           data = excluded.data,
+           fetched_at = excluded.fetched_at",
+        params![domain, content_type, data, now],
+    )?;
+    Ok(())
+}
+
+/// Return all user-authorized custom logo domains sorted alphabetically.
+pub fn list_custom_logo_domains(db_path: &Path) -> rusqlite::Result<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT domain FROM custom_logo_domains ORDER BY domain ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Return all user-authorized custom logo domains as a lookup set.
+pub fn list_custom_logo_domain_set(db_path: &Path) -> rusqlite::Result<HashSet<String>> {
+    Ok(list_custom_logo_domains(db_path)?.into_iter().collect())
+}
+
+/// Check whether `domain` is present in the user-authorized `custom_logo_domains` table.
+pub fn is_custom_logo_domain(db_path: &Path, domain: &str) -> rusqlite::Result<bool> {
+    let conn = Connection::open(db_path)?;
+    let hit: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM custom_logo_domains WHERE domain = ?1",
+            params![domain],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hit.is_some())
+}
+
+/// Authorize `domain` in `custom_logo_domains` for verified logo lookups.
+pub fn add_custom_logo_domain(db_path: &Path, domain: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open(db_path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO custom_logo_domains (domain, created_at) VALUES (?1, ?2)
+         ON CONFLICT(domain) DO UPDATE SET created_at = excluded.created_at",
+        params![domain, now],
+    )?;
+    Ok(())
+}
+
+/// Remove `domain` from `custom_logo_domains` and purge its cached icon from `logo_cache`.
+pub fn remove_custom_logo_domain(db_path: &Path, domain: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open(db_path)?;
+    conn.execute("DELETE FROM custom_logo_domains WHERE domain = ?1", params![domain])?;
+    conn.execute("DELETE FROM logo_cache WHERE domain = ?1", params![domain])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext_and_filetype_operators_match_exact_extensions() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_db_ext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.db");
+        init_schema(&db_path).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (id, msg_uid, folder, subject, thread_key, sender, recipients, date_str, ts, snippet, body_text, has_attachments, attachment_names, is_spam, auth_verified, spam_reason, source_file, mbox_offset, mbox_length)
+             VALUES
+             (1, 'u1', 'inbox', 'Invoice', 'invoice', 'billing@acme.example', 'user@example.com', 'Dec 30', 100, '', '', 1, 'invoice.pdf report.docx', 0, 1, '', 'a.mbox', 0, 100),
+             (2, 'u2', 'inbox', 'Contract', 'contract', 'legal@acme.example', 'user@example.com', 'Dec 30', 200, '', '', 1, 'contract.doc', 0, 0, '', 'a.mbox', 100, 100)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (pdf_rows, _) = list_messages(&db_path, "inbox", "ext:pdf", 1, 10).unwrap();
+        assert_eq!(pdf_rows.len(), 1);
+        assert_eq!(pdf_rows[0].id, 1);
+
+        let (docx_rows, _) = list_messages(&db_path, "inbox", "filetype:.docx", 1, 10).unwrap();
+        assert_eq!(docx_rows.len(), 1);
+        assert_eq!(docx_rows[0].id, 1);
+
+        let (doc_rows, _) = list_messages(&db_path, "inbox", "ext:doc", 1, 10).unwrap();
+        assert_eq!(doc_rows.len(), 1);
+        assert_eq!(doc_rows[0].id, 2);
+
+        let (no_pdf, _) = list_messages(&db_path, "inbox", "-ext:pdf", 1, 10).unwrap();
+        assert_eq!(no_pdf.len(), 1);
+        assert_eq!(no_pdf[0].id, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

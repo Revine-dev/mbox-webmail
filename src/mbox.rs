@@ -1,11 +1,23 @@
+//! Streaming RFC 5322 / `.mbox` parser, phishing/spam heuristics, and HTML defanging.
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Local, Utc};
-use mail_parser::{Address, MessageParser, MimeHeaders};
-use std::collections::HashMap;
+use mail_parser::{Address, Message, MessageParser, MimeHeaders};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+/// Security or diagnostic header summary chip shown in the message header inspector.
+#[derive(Debug, Clone, Serialize)]
+pub struct HeaderHighlight {
+    pub label: String,
+    pub value: String,
+    pub tone: String,
+}
+
+/// Extracted metadata, search text, spam analysis, and byte offset for indexing a message.
 #[derive(Debug, Clone)]
 pub struct IndexedMessage {
     pub msg_uid: String,
@@ -22,12 +34,14 @@ pub struct IndexedMessage {
     pub attachment_names: String,
     pub is_starred_header: bool,
     pub is_spam: bool,
+    pub auth_verified: bool,
     pub spam_reason: String,
     pub source_file: String,
     pub mbox_offset: u64,
     pub mbox_length: u64,
 }
 
+/// Lightweight descriptor for an email attachment shown in the viewer UI.
 #[derive(Debug, Clone)]
 pub struct AttachmentInfo {
     pub index: usize,
@@ -36,6 +50,7 @@ pub struct AttachmentInfo {
     pub size: usize,
 }
 
+/// Parsed email bodies (`plain_text` and optional `html_body`) and attachment list.
 #[derive(Debug)]
 pub struct RenderedMessage {
     pub subject: String,
@@ -48,6 +63,7 @@ pub struct RenderedMessage {
     pub attachments: Vec<AttachmentInfo>,
 }
 
+/// Decoded attachment bytes and headers served on download.
 #[derive(Debug)]
 pub struct AttachmentPayload {
     pub filename: String,
@@ -127,9 +143,57 @@ pub fn read_raw_slice(path: &Path, offset: u64, length: u64) -> io::Result<Vec<u
     Ok(buf)
 }
 
-/// Classify a message into `(folder, is_starred, is_spam, spam_reason)` without needing a hardcoded address list.
-/// High-confidence spam on inbound messages is routed directly to the `spam` folder (like Gmail / Proton Mail).
-pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
+struct HeaderSignals {
+    folder: String,
+    starred: bool,
+    high_conf_spam: bool,
+    base_score: u32,
+    reasons: Vec<String>,
+    dmarc_pass: bool,
+    auth_failed: bool,
+    dkim_pass_domains: Vec<String>,
+}
+
+fn has_auth_token(s: &str, tok: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '=' && c != '-' && c != '_')
+        .any(|w| w == tok)
+}
+
+fn extract_dkim_header_domains(clause: &str, out: &mut Vec<String>) {
+    for part in clause.split_whitespace() {
+        if let Some(d) = part.strip_prefix("header.d=") {
+            let clean = d.trim_matches(|c: char| c == ';' || c == '"' || c == '\'').trim_end_matches('.');
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+            }
+        } else if let Some(i_val) = part.strip_prefix("header.i=") {
+            if let Some((_, d)) = i_val.rsplit_once('@') {
+                let clean = d.trim_matches(|c: char| c == ';' || c == '"' || c == '\'').trim_end_matches('.');
+                if !clean.is_empty() {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn sender_email_domain(sender: &str) -> Option<String> {
+    let first = sender.split(',').next()?.trim();
+    let addr = if let Some((_, after)) = first.rsplit_once('<') {
+        after.split('>').next().unwrap_or("").trim()
+    } else {
+        first
+    };
+    let (_, dom) = addr.rsplit_once('@')?;
+    let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn classify_headers_detailed(raw: &[u8]) -> HeaderSignals {
     let header_end = find_header_end(raw);
     let header_bytes = &raw[..header_end];
     let header_str = String::from_utf8_lossy(header_bytes);
@@ -138,7 +202,11 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
     let mut has_delivery_header = false;
     let mut gmail_labels: Option<String> = None;
     let mut high_conf_spam = false;
+    let mut base_score = 0u32;
     let mut spam_reasons: Vec<String> = Vec::new();
+    let mut dmarc_pass = false;
+    let mut auth_failed = false;
+    let mut dkim_pass_domains: Vec<String> = Vec::new();
 
     for line in unfold_headers(&header_str) {
         let Some((name, value)) = line.split_once(':') else {
@@ -164,8 +232,10 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
                 if let Ok(score) = val.parse::<f64>() {
                     if score >= 10.0 {
                         high_conf_spam = true;
+                        base_score += 10;
                         spam_reasons.push(format!("High Proton spam score ({:.0})", score));
                     } else if score >= 6.0 {
+                        base_score += 6;
                         spam_reasons.push(format!("Elevated Proton spam score ({:.1})", score));
                     }
                 }
@@ -173,24 +243,28 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
             "x-pm-spam-action" => {
                 if val_lc == "spam" {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("Marked as spam by Proton Mail".to_string());
                 }
             }
             "x-pm-spam" => {
                 if val_lc == "true" || val_lc == "yes" || val_lc == "1" {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("Flagged as spam by Proton Mail".to_string());
                 }
             }
             "x-spam-flag" => {
                 if val_lc.starts_with("yes") {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("Flagged as spam (X-Spam-Flag: YES)".to_string());
                 }
             }
             "x-spam-status" => {
                 if val_lc.starts_with("yes") {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("Flagged as spam (X-Spam-Status: Yes)".to_string());
                 }
             }
@@ -198,8 +272,10 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
                 if let Ok(score) = val.parse::<f64>() {
                     if score >= 8.0 {
                         high_conf_spam = true;
+                        base_score += 10;
                         spam_reasons.push(format!("High spam score ({:.1})", score));
                     } else if score >= 5.0 {
+                        base_score += 6;
                         spam_reasons.push(format!("Elevated spam score ({:.1})", score));
                     }
                 }
@@ -208,8 +284,10 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
                 let stars = val.chars().filter(|&c| c == '*').count();
                 if stars >= 8 {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push(format!("High spam level ({} stars)", stars));
                 } else if stars >= 5 {
+                    base_score += 6;
                     spam_reasons.push(format!("Elevated spam level ({} stars)", stars));
                 }
             }
@@ -217,15 +295,32 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
                 if !val.is_empty() {
                     has_delivery_header = true;
                 }
+                for clause in val_lc.split(';') {
+                    if has_auth_token(clause, "dmarc=pass") {
+                        dmarc_pass = true;
+                    }
+                    if has_auth_token(clause, "dmarc=fail")
+                        || has_auth_token(clause, "dmarc=reject")
+                        || has_auth_token(clause, "dkim=fail")
+                    {
+                        auth_failed = true;
+                    }
+                    if has_auth_token(clause, "dkim=pass") {
+                        extract_dkim_header_domains(clause, &mut dkim_pass_domains);
+                    }
+                }
                 if val_lc.contains("dmarc=reject")
                     || (val_lc.contains("dmarc=fail") && val_lc.contains("spf=fail"))
                 {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("DMARC & SPF authentication failed (likely spoofing)".to_string());
                 } else if val_lc.contains("dmarc=fail") {
+                    base_score += 6;
                     spam_reasons.push("DMARC authentication failed (possible spoofing)".to_string());
                 } else if val_lc.contains("spf=fail") && val_lc.contains("dkim=fail") {
                     high_conf_spam = true;
+                    base_score += 10;
                     spam_reasons.push("SPF and DKIM verification failed".to_string());
                 }
             }
@@ -251,6 +346,7 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
         starred = parts.iter().any(|l| l == "starred");
         if parts.iter().any(|l| l == "spam") {
             high_conf_spam = true;
+            base_score += 10;
             spam_reasons.push("Labeled as Spam".to_string());
         }
         if parts.iter().any(|l| l == "sent") {
@@ -260,7 +356,7 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
         }
     }
 
-    let mut folder = folder_override.unwrap_or_else(|| {
+    let folder = folder_override.unwrap_or_else(|| {
         if has_delivery_header || received_count >= 2 {
             "inbox".to_string()
         } else {
@@ -268,17 +364,112 @@ pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
         }
     });
 
-    // Sent messages shouldn't be moved or flagged by inbound heuristics
     if folder == "sent" {
         spam_reasons.clear();
-    } else if high_conf_spam {
-        // Move confident spam directly out of Inbox into the Spam folder
-        folder = "spam".to_string();
+        high_conf_spam = false;
+        base_score = 0;
     }
 
-    let is_spam = !spam_reasons.is_empty();
-    let spam_reason = spam_reasons.join(" • ");
-    (folder, starred, is_spam, spam_reason)
+    HeaderSignals {
+        folder,
+        starred,
+        high_conf_spam,
+        base_score,
+        reasons: spam_reasons,
+        dmarc_pass,
+        auth_failed,
+        dkim_pass_domains,
+    }
+}
+
+/// Classify a message into `(folder, is_starred, is_spam, spam_reason)` without needing a hardcoded address list.
+/// High-confidence spam on inbound messages is routed directly to the `spam` folder (like Gmail / Proton Mail).
+#[cfg(test)]
+pub fn classify_headers(raw: &[u8]) -> (String, bool, bool, String) {
+    let sig = classify_headers_detailed(raw);
+    let mut folder = sig.folder;
+    if folder != "sent" && sig.high_conf_spam {
+        folder = "spam".to_string();
+    }
+    let is_spam = !sig.reasons.is_empty();
+    (folder, sig.starred, is_spam, sig.reasons.join(" • "))
+}
+
+/// Extract raw RFC 5322 headers for the "View headers" inspector.
+pub fn extract_raw_headers(raw: &[u8]) -> String {
+    let end = find_header_end(raw);
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// Extract highlighted security/diagnostic header entries for the "View headers" panel.
+pub fn summarize_headers(raw: &[u8]) -> Vec<HeaderHighlight> {
+    let end = find_header_end(raw);
+    let header_str = String::from_utf8_lossy(&raw[..end]);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in unfold_headers(&header_str) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let (label, tone) = match key.as_str() {
+            "return-path" => ("Return-Path", "neutral"),
+            "reply-to" => ("Reply-To", "neutral"),
+            "authentication-results" => {
+                let lc = val.to_ascii_lowercase();
+                let t = if lc.contains("fail") || lc.contains("reject") || lc.contains("softfail") {
+                    "bad"
+                } else if lc.contains("pass") {
+                    "ok"
+                } else {
+                    "neutral"
+                };
+                ("Authentication-Results", t)
+            }
+            "received-spf" => {
+                let lc = val.to_ascii_lowercase();
+                let t = if lc.starts_with("fail") || lc.starts_with("softfail") {
+                    "bad"
+                } else if lc.starts_with("pass") {
+                    "ok"
+                } else {
+                    "neutral"
+                };
+                ("Received-SPF", t)
+            }
+            "x-pm-spamscore" => {
+                let t = match val.parse::<f64>() {
+                    Ok(s) if s >= 6.0 => "bad",
+                    Ok(_) => "ok",
+                    Err(_) => "neutral",
+                };
+                ("X-Pm-Spamscore", t)
+            }
+            "x-spam-status" | "x-spam-flag" => {
+                let t = if val.to_ascii_lowercase().starts_with("yes") {
+                    "bad"
+                } else {
+                    "ok"
+                };
+                (name.trim(), t)
+            }
+            "message-id" => ("Message-ID", "neutral"),
+            _ => continue,
+        };
+        if seen.insert(label.to_string()) {
+            out.push(HeaderHighlight {
+                label: label.to_string(),
+                value: val.to_string(),
+                tone: tone.to_string(),
+            });
+        }
+    }
+    out
 }
 
 fn find_header_end(raw: &[u8]) -> usize {
@@ -461,17 +652,626 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Parse a raw message slice into an `IndexedMessage` ready for SQLite FTS5 insertion.
+struct BrandRule {
+    label: &'static str,
+    keywords: &'static [&'static str],
+    allowed_domains: &'static [&'static str],
+    whole_word: bool,
+}
+
+const BRAND_RULES: &[BrandRule] = &[
+    BrandRule {
+        label: "Prime Video / Amazon",
+        keywords: &["prime video", "primevideo", "amazon prime", "amazon"],
+        allowed_domains: &[
+            "amazon.com", "amazon.fr", "amazon.co.uk", "amazon.de", "amazon.es",
+            "amazon.it", "amazon.ca", "amazon.nl", "amazon.be", "amazon.com.au",
+            "amazon.co.jp", "primevideo.com", "audible.com", "audible.fr",
+        ],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Netflix",
+        keywords: &["netflix"],
+        allowed_domains: &["netflix.com", "netflix.net"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "PayPal",
+        keywords: &["paypal"],
+        allowed_domains: &[
+            "paypal.com", "paypal.fr", "paypal.co.uk", "paypal.de", "paypal-communication.com",
+        ],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Apple",
+        keywords: &["apple support", "apple id", "icloud", "app store", "apple billing"],
+        allowed_domains: &["apple.com", "icloud.com", "itunes.com"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Microsoft",
+        keywords: &["microsoft", "office 365", "outlook team"],
+        allowed_domains: &[
+            "microsoft.com", "microsoftonline.com", "office.com", "live.com", "outlook.com",
+        ],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Google",
+        keywords: &["google support", "google account", "google play", "gmail team"],
+        allowed_domains: &["google.com", "youtube.com"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Disney+",
+        keywords: &["disney+", "disney plus", "disneyplus"],
+        allowed_domains: &["disney.com", "disneyplus.com", "disneymail.com", "disneymail.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "La Poste / Colissimo",
+        keywords: &["la poste", "laposte", "colissimo"],
+        allowed_domains: &["laposte.fr", "laposte.net", "colissimo.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Chronopost",
+        keywords: &["chronopost"],
+        allowed_domains: &["chronopost.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Mondial Relay",
+        keywords: &["mondial relay", "mondialrelay"],
+        allowed_domains: &["mondialrelay.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "DHL",
+        keywords: &["dhl"],
+        allowed_domains: &["dhl.com", "dhl.de", "dhl.fr"],
+        whole_word: true,
+    },
+    BrandRule {
+        label: "FedEx",
+        keywords: &["fedex"],
+        allowed_domains: &["fedex.com"],
+        whole_word: true,
+    },
+    BrandRule {
+        label: "Ameli / Assurance Maladie",
+        keywords: &["ameli", "assurance maladie", "carte vitale"],
+        allowed_domains: &["ameli.fr", "assurance-maladie.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Impots / Finances Publiques",
+        keywords: &["dgfip", "finances publiques", "impots.gouv", "antai"],
+        allowed_domains: &["gouv.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Doctolib",
+        keywords: &["doctolib"],
+        allowed_domains: &["doctolib.fr", "doctolib.com"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "SNCF",
+        keywords: &["sncf"],
+        allowed_domains: &["sncf.com", "sncf-connect.com", "oui.sncf"],
+        whole_word: true,
+    },
+    BrandRule {
+        label: "Revolut",
+        keywords: &["revolut"],
+        allowed_domains: &["revolut.com"],
+        whole_word: true,
+    },
+    BrandRule {
+        label: "BoursoBank / Boursorama",
+        keywords: &["boursobank", "boursorama"],
+        allowed_domains: &["boursobank.com", "boursorama.com", "boursorama.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Credit Agricole",
+        keywords: &["credit agricole"],
+        allowed_domains: &["credit-agricole.fr", "credit-agricole.com"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "BNP Paribas",
+        keywords: &["bnp paribas"],
+        allowed_domains: &["bnpparibas.com", "bnpparibas.fr", "mabanque.bnpparibas"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Societe Generale",
+        keywords: &["societe generale"],
+        allowed_domains: &["societegenerale.fr", "sg.fr"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Ledger",
+        keywords: &["ledger live", "ledger support"],
+        allowed_domains: &["ledger.com"],
+        whole_word: false,
+    },
+    BrandRule {
+        label: "Binance",
+        keywords: &["binance"],
+        allowed_domains: &["binance.com", "binance.us"],
+        whole_word: true,
+    },
+    BrandRule {
+        label: "Coinbase",
+        keywords: &["coinbase"],
+        allowed_domains: &["coinbase.com"],
+        whole_word: true,
+    },
+];
+
+fn is_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+fn map_confusable_char(ch: char) -> char {
+    match ch {
+        // Cyrillic lookalikes
+        'а' | 'А' => 'a',
+        'в' | 'В' => 'b',
+        'с' | 'С' => 'c',
+        'е' | 'Е' => 'e',
+        'н' | 'Н' => 'h',
+        'і' | 'І' | 'ї' | 'Ї' => 'i',
+        'к' | 'К' => 'k',
+        'м' | 'М' => 'm',
+        'о' | 'О' => 'o',
+        'р' | 'Р' => 'p',
+        'т' | 'Т' => 't',
+        'у' | 'У' => 'y',
+        'х' | 'Х' => 'x',
+        // Greek lookalikes
+        'α' | 'Α' => 'a',
+        'β' | 'Β' => 'b',
+        'ε' | 'Ε' => 'e',
+        'ι' | 'Ι' => 'i',
+        'κ' | 'Κ' => 'k',
+        'μ' | 'Μ' => 'm',
+        'ν' | 'Ν' => 'n',
+        'ο' | 'Ο' => 'o',
+        'ρ' | 'Ρ' => 'p',
+        'τ' | 'Τ' => 't',
+        'χ' | 'Χ' => 'x',
+        // Accented Latin
+        'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+        'ç' | 'Ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ñ' | 'Ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'ö' | 'õ' | 'Ò' | 'Ó' | 'Ô' | 'Ö' | 'Õ' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ý' | 'ÿ' | 'Ý' => 'y',
+        // Leetspeak digits
+        '0' => 'o',
+        '1' | '|' => 'i',
+        '3' => 'e',
+        '4' | '@' => 'a',
+        '5' | '$' => 's',
+        '7' => 't',
+        _ => ch.to_ascii_lowercase(),
+    }
+}
+
+fn normalize_for_lure(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if is_zero_width(ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+            'ç' | 'Ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+            'ñ' | 'Ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' | 'Ò' | 'Ó' | 'Ô' | 'Ö' | 'Õ' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+            'ý' | 'ÿ' | 'Ý' => 'y',
+            _ => ch.to_ascii_lowercase(),
+        };
+        if mapped.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalize_confusables(s: &str, l_as_i: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if is_zero_width(ch) {
+            continue;
+        }
+        let mut mapped = map_confusable_char(ch);
+        if l_as_i && mapped == 'l' {
+            mapped = 'i';
+        }
+        if mapped.is_alphanumeric() || mapped == '+' || mapped == '.' {
+            out.push(mapped);
+            prev_ws = false;
+        } else if !prev_ws {
+            out.push(' ');
+            prev_ws = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn has_mixed_script_token(s: &str) -> bool {
+    for tok in s.split(|c: char| !c.is_alphabetic()) {
+        if tok.chars().count() < 2 {
+            continue;
+        }
+        let has_latin = tok.chars().any(|c| c.is_ascii_alphabetic());
+        let has_cyr_or_greek = tok
+            .chars()
+            .any(|c| ('\u{0370}'..='\u{03FF}').contains(&c) || ('\u{0400}'..='\u{04FF}').contains(&c));
+        if has_latin && has_cyr_or_greek {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect obfuscated uppercase words using lowercase 'l' for 'I' (e.g. "PRlME", "VlDEO", "PAYPAl")
+/// or digits for letters inside brand/phishing words (e.g. "AMAZ0N", "PR1ME").
+fn find_lookalike_words(s: &str) -> Vec<String> {
+    const BRAND_OR_LURE_WORDS: &[&str] = &[
+        "amazon", "prime", "video", "paypal", "netflix", "microsoft", "google", "apple",
+        "disney", "chronopost", "colissimo", "laposte", "ameli", "impots", "revolut",
+        "boursobank", "boursorama", "urgent", "client", "service", "support", "compte",
+        "account", "remboursement", "facture", "invoice",
+    ];
+    let mut hits = Vec::new();
+    for raw_tok in s.split(|c: char| !c.is_alphanumeric()) {
+        let tok: String = raw_tok.chars().filter(|&c| !is_zero_width(c)).collect();
+        let len = tok.chars().count();
+        if len < 4 {
+            continue;
+        }
+        let upper_cnt = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
+        let l_cnt = tok.chars().filter(|&c| c == 'l').count();
+        let other_lower = tok
+            .chars()
+            .any(|c| c.is_ascii_lowercase() && c != 'l');
+        let digit_cnt = tok.chars().filter(|c| c.is_ascii_digit()).count();
+
+        if upper_cnt >= 3 && l_cnt >= 1 && !other_lower && digit_cnt == 0 {
+            hits.push(tok);
+            continue;
+        }
+
+        if upper_cnt >= 3 && digit_cnt >= 1 && !other_lower {
+            let norm = normalize_confusables(&tok, true);
+            if BRAND_OR_LURE_WORDS.iter().any(|w| norm == *w) {
+                hits.push(tok);
+            }
+        }
+    }
+    hits
+}
+
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    haystack.split_whitespace().any(|w| w == needle)
+}
+
+fn domain_matches_brand(domain: &str, allowed: &[&str]) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    allowed.iter().any(|&a| {
+        domain == a || domain.ends_with(&format!(".{}", a))
+    })
+}
+
+fn extract_embedded_domain(display_name: &str) -> Option<String> {
+    for tok in display_name.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',')) {
+        if let Some((_, dom)) = tok.split_once('@') {
+            let dom = dom.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+            if dom.contains('.') && dom.len() >= 4 {
+                return Some(dom.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn analyze_phishing_heuristics(
+    msg: &Message<'_>,
+    subject: &str,
+    body_text: &str,
+    skip_brand_mismatch: bool,
+    score: &mut u32,
+    reasons: &mut Vec<String>,
+) {
+    let mut from_name = String::new();
+    let mut from_email = String::new();
+    if let Some(addr) = msg.from() {
+        if let Some(first) = addr.iter().next() {
+            if let Some(n) = first.name() {
+                from_name = n.trim().to_string();
+            }
+            if let Some(e) = first.address() {
+                from_email = e.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    let sender_domain = from_email
+        .split_once('@')
+        .map(|(_, d)| d.to_string())
+        .unwrap_or_default();
+    let sender_local = from_email
+        .split_once('@')
+        .map(|(l, _)| l.to_string())
+        .unwrap_or_default();
+
+    // 1. Invisible zero-width obfuscation characters
+    if from_name.chars().any(is_zero_width) || subject.chars().any(is_zero_width) {
+        *score += 5;
+        reasons.push("Contains invisible obfuscation characters".to_string());
+    }
+
+    // 2. Mixed-script homoglyphs (Cyrillic/Greek mixed with Latin)
+    if has_mixed_script_token(&from_name) || has_mixed_script_token(subject) {
+        *score += 7;
+        reasons.push("Uses mixed-script lookalike characters (homoglyph spoofing)".to_string());
+    }
+
+    // 3. Lookalike characters in uppercase display name (e.g. "PRlME VlDEO") or subject
+    let name_lookalikes = find_lookalike_words(&from_name);
+    if !name_lookalikes.is_empty() {
+        *score += 7;
+        reasons.push(format!(
+            "Sender name uses lookalike characters ({})",
+            name_lookalikes.join(", ")
+        ));
+    } else {
+        let subj_lookalikes = find_lookalike_words(subject);
+        if !subj_lookalikes.is_empty() {
+            *score += 5;
+            reasons.push(format!(
+                "Subject uses lookalike characters ({})",
+                subj_lookalikes.join(", ")
+            ));
+        }
+    }
+
+    // 4. Display name spoofing an unrelated email address
+    if let Some(embedded_dom) = extract_embedded_domain(&from_name) {
+        if !sender_domain.is_empty()
+            && embedded_dom != sender_domain
+            && !sender_domain.ends_with(&format!(".{}", embedded_dom))
+        {
+            *score += 6;
+            reasons.push(format!(
+                "Sender display name spoofs domain ({})",
+                embedded_dom
+            ));
+        }
+    }
+
+    // 5. Brand impersonation: display name claims brand, actual sender domain is unrelated
+    if !skip_brand_mismatch && !from_name.is_empty() && !sender_domain.is_empty() {
+        let norm_name_l = normalize_confusables(&from_name, true);
+        let norm_name_exact = normalize_confusables(&from_name, false);
+        for rule in BRAND_RULES {
+            if domain_matches_brand(&sender_domain, rule.allowed_domains) {
+                continue;
+            }
+            let matched = rule.keywords.iter().any(|&kw| {
+                let kw_l = normalize_confusables(kw, true);
+                if rule.whole_word {
+                    contains_whole_word(&norm_name_exact, kw)
+                        || contains_whole_word(&norm_name_l, &kw_l)
+                } else {
+                    norm_name_exact.contains(kw) || norm_name_l.contains(&kw_l)
+                }
+            });
+            if matched {
+                *score += 6;
+                reasons.push(format!(
+                    "Impersonates {} from unrelated domain ({})",
+                    rule.label, sender_domain
+                ));
+                break;
+            }
+        }
+    }
+
+    // 6. Punycode or lookalike brand in sender domain itself
+    if sender_domain.contains("xn--") {
+        *score += 4;
+        reasons.push(format!("Sender domain uses Punycode IDN ({})", sender_domain));
+    } else if !sender_domain.is_empty() {
+        let dom_norm = normalize_confusables(&sender_domain, true).replace(' ', "");
+        for rule in BRAND_RULES {
+            if rule.whole_word || domain_matches_brand(&sender_domain, rule.allowed_domains) {
+                continue;
+            }
+            let brand_hit = rule.keywords.iter().any(|&kw| {
+                let kw_compact = normalize_confusables(kw, true).replace(' ', "");
+                kw_compact.len() >= 6 && dom_norm.contains(&kw_compact)
+            });
+            if brand_hit {
+                *score += 7;
+                reasons.push(format!(
+                    "Sender domain mimics {} ({})",
+                    rule.label, sender_domain
+                ));
+                break;
+            }
+        }
+    }
+
+    // 7. Reply-To domain mismatch on service/support/freemail
+    if let Some(rt) = msg.reply_to() {
+        if let Some(first_rt) = rt.iter().next() {
+            if let Some(rt_email) = first_rt.address() {
+                if let Some((_, rt_dom_raw)) = rt_email.trim().split_once('@') {
+                    let rt_dom = rt_dom_raw.to_ascii_lowercase();
+                    if !sender_domain.is_empty() && !rt_dom.is_empty() && rt_dom != sender_domain {
+                        let freemail_rt = matches!(
+                            rt_dom.as_str(),
+                            "gmail.com"
+                                | "yahoo.com"
+                                | "hotmail.com"
+                                | "outlook.com"
+                                | "proton.me"
+                                | "icloud.com"
+                                | "mail.ru"
+                                | "yandex.ru"
+                        );
+                        let service_sender = matches!(
+                            sender_local.as_str(),
+                            "support" | "service" | "billing" | "noreply" | "no-reply" | "admin" | "info"
+                        );
+                        if freemail_rt || service_sender {
+                            *score += 3;
+                            reasons.push(format!(
+                                "Reply-To domain ({}) differs from sender ({})",
+                                rt_dom, sender_domain
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Phishing / scam lure phrases (Subject + leading Body, capped so legitimate mails aren't flagged alone)
+    let subj_norm = normalize_for_lure(subject);
+    let body_sample = truncate_chars(body_text, 4000);
+    let body_norm = normalize_for_lure(&body_sample);
+    let combined_norm = format!("{} {}", subj_norm, body_norm);
+
+    let mut lure_score = 0u32;
+    let refund_lures = [
+        "etre rembourse",
+        "souhaitez etre rembourse",
+        "remboursement",
+        "abonnement annuel",
+        "claim your refund",
+        "confirm your refund",
+        "annual subscription",
+        "paiement refuse",
+        "payment declined",
+        "billing problem",
+        "mise a jour de paiement",
+        "renouvellement automatique",
+    ];
+    let urgency_lures = [
+        "veuillez confirmer",
+        "action requise",
+        "derniere relance",
+        "compte suspendu",
+        "compte bloque",
+        "account suspended",
+        "verify your account",
+        "confirm your identity",
+        "within 24 hours",
+        "sous 24h",
+        "sous 48h",
+    ];
+    let delivery_tax_lures = [
+        "colis en attente",
+        "frais de livraison",
+        "frais de douane",
+        "carte vitale",
+        "avis de contravention",
+        "customs fee",
+        "delivery attempt failed",
+    ];
+    let prize_crypto_lures = [
+        "vous avez gagne",
+        "claim your prize",
+        "seed phrase",
+        "recovery phrase",
+        "wallet compromised",
+    ];
+
+    let mut lure_hits = Vec::new();
+    if refund_lures.iter().any(|p| subj_norm.contains(p)) {
+        lure_score += 3;
+        lure_hits.push("refund/subscription");
+    } else if refund_lures.iter().any(|p| body_norm.contains(p)) {
+        lure_score += 2;
+        lure_hits.push("refund/subscription");
+    }
+    if urgency_lures.iter().any(|p| combined_norm.contains(p)) {
+        lure_score += 2;
+        lure_hits.push("urgent verification");
+    }
+    if delivery_tax_lures.iter().any(|p| combined_norm.contains(p)) {
+        lure_score += 2;
+        lure_hits.push("delivery/tax");
+    }
+    if prize_crypto_lures.iter().any(|p| combined_norm.contains(p)) {
+        lure_score += 3;
+        lure_hits.push("prize/crypto");
+    }
+
+    if lure_score > 0 {
+        *score += lure_score.min(5);
+        reasons.push(format!("Phishing lure pattern ({})", lure_hits.join(", ")));
+    }
+}
+
+/// Test shorthand for [`parse_for_index_with_custom`] with an empty custom-domain set.
+#[cfg(test)]
 pub fn parse_for_index(
     raw: &[u8],
     source_file: &str,
     mbox_offset: u64,
     mbox_length: u64,
 ) -> IndexedMessage {
-    let (folder, is_starred_header, is_spam, spam_reason) = classify_headers(raw);
+    let empty = HashSet::new();
+    parse_for_index_with_custom(raw, source_file, mbox_offset, mbox_length, &empty)
+}
+
+/// Parse a raw message slice into an `IndexedMessage` ready for SQLite FTS5 insertion,
+/// honoring user-authorized custom domains when evaluating authenticated brand rules.
+pub fn parse_for_index_with_custom(
+    raw: &[u8],
+    source_file: &str,
+    mbox_offset: u64,
+    mbox_length: u64,
+    custom_domains: &HashSet<String>,
+) -> IndexedMessage {
+    let sig = classify_headers_detailed(raw);
+    let is_starred_header = sig.starred;
     let parser = MessageParser::default();
 
     let Some(msg) = parser.parse(raw) else {
+        let mut folder = sig.folder;
+        if folder != "sent" && sig.high_conf_spam {
+            folder = "spam".to_string();
+        }
+        let is_spam = !sig.reasons.is_empty();
         return IndexedMessage {
             msg_uid: stable_hash_uid(0, "", source_file, mbox_offset),
             folder,
@@ -487,7 +1287,8 @@ pub fn parse_for_index(
             attachment_names: String::new(),
             is_starred_header,
             is_spam,
-            spam_reason,
+            auth_verified: false,
+            spam_reason: sig.reasons.join(" • "),
             source_file: source_file.to_string(),
             mbox_offset,
             mbox_length,
@@ -524,6 +1325,52 @@ pub fn parse_for_index(
         String::new()
     };
 
+    let mut folder = sig.folder;
+    let mut score = sig.base_score;
+    let mut high_conf_spam = sig.high_conf_spam;
+    let mut reasons = sig.reasons;
+
+    let dkim_aligned = sender_email_domain(&sender).is_some_and(|from_dom| {
+        sig.dkim_pass_domains.iter().any(|d| {
+            d == &from_dom
+                || from_dom.ends_with(&format!(".{d}"))
+                || d.ends_with(&format!(".{from_dom}"))
+        })
+    });
+    let raw_auth_ok = !sig.auth_failed && (sig.dmarc_pass || dkim_aligned);
+    let custom_domain_ok = raw_auth_ok
+        && sender_email_domain(&sender).is_some_and(|d| {
+            custom_domains.contains(&d)
+                || crate::brands::extract_registrable_domain(&d)
+                    .is_some_and(|root| custom_domains.contains(&root))
+        });
+
+    if folder != "sent" {
+        analyze_phishing_heuristics(
+            &msg,
+            &subject,
+            &body_text,
+            custom_domain_ok,
+            &mut score,
+            &mut reasons,
+        );
+        if score >= 8 {
+            high_conf_spam = true;
+        }
+        if high_conf_spam {
+            folder = "spam".to_string();
+        }
+    }
+
+    // Only flag as spam/suspicious if score >= 6 or a strong header rule triggered
+    let (is_spam, spam_reason) = if folder != "sent" && (high_conf_spam || score >= 6) {
+        (true, reasons.join(" • "))
+    } else {
+        (false, String::new())
+    };
+
+    let auth_verified = !is_spam && raw_auth_ok;
+
     let snippet = truncate_chars(&body_text, 150);
     let indexed_body = truncate_chars(&body_text, 50_000);
 
@@ -556,6 +1403,7 @@ pub fn parse_for_index(
         attachment_names: att_names.join(" "),
         is_starred_header,
         is_spam,
+        auth_verified,
         spam_reason,
         source_file: source_file.to_string(),
         mbox_offset,
@@ -686,9 +1534,12 @@ fn is_remote_url(val: &str) -> bool {
         || t.starts_with("ftp://")
 }
 
-/// Neutralize remote URLs (`href`, `src`, `srcset`, `action`, `background`) inside HTML tags
-/// for suspected spam / phishing messages so links cannot be clicked or navigated.
-pub fn disable_remote_urls_html(html: &str) -> String {
+/// Selectively neutralize remote links (`href`, `action`) and/or remote media/image URLs
+/// (`src`, `srcset`, `background`, `poster`) inside HTML tags.
+pub fn filter_remote_urls_html(html: &str, block_links: bool, block_images: bool) -> String {
+    if !block_links && !block_images {
+        return html.to_string();
+    }
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 128);
@@ -785,12 +1636,11 @@ pub fn disable_remote_urls_html(html: &str) -> String {
             };
 
             let name_lc = attr_name.to_ascii_lowercase();
-            let is_url_attr = matches!(
-                name_lc.as_str(),
-                "href" | "src" | "srcset" | "action" | "background" | "poster"
-            );
+            let is_link_attr = matches!(name_lc.as_str(), "href" | "action");
+            let is_media_attr = matches!(name_lc.as_str(), "src" | "srcset" | "background" | "poster");
+            let should_block = (block_links && is_link_attr) || (block_images && is_media_attr);
 
-            if is_url_attr && is_remote_url(inner_val) {
+            if should_block && is_remote_url(inner_val) {
                 out.push_str("data-blocked-");
                 out.push_str(&name_lc);
                 out.push('=');
@@ -835,4 +1685,148 @@ pub fn defang_plain_urls(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_prime_video_homoglyph_phishing() {
+        let raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Return-Path: <bounce@phishing-sender.example>\r\n",
+            "Authentication-Results: mx.example.com; dmarc=pass; spf=pass\r\n",
+            "From: PRlME VlDEO <support@phishing-sender.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: =?UTF-8?Q?Alex_Martin_=E2=80=94_Confirm_your_refund_on_your_annual_subscription.?=\r\n",
+            "Message-ID: <fake123@phishing-sender.example>\r\n",
+            "\r\n",
+            "Hello, click here to claim your refund within 24 hours.\r\n"
+        );
+        let idx = parse_for_index(raw.as_bytes(), "test.mbox", 0, raw.len() as u64);
+        assert_eq!(idx.folder, "spam", "Expected phishing to route to spam, got {:?}", idx);
+        assert!(idx.is_spam);
+        assert!(idx.spam_reason.contains("lookalike"), "reason: {}", idx.spam_reason);
+        assert!(idx.spam_reason.contains("Prime Video"), "reason: {}", idx.spam_reason);
+    }
+
+    #[test]
+    fn allows_legitimate_prime_video_mail() {
+        let raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example.com; dmarc=pass; spf=pass\r\n",
+            "From: Prime Video <no-reply@primevideo.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Confirmation of your refund for your annual subscription\r\n",
+            "Message-ID: <legit123@primevideo.com>\r\n",
+            "\r\n",
+            "Your refund has been processed.\r\n"
+        );
+        let idx = parse_for_index(raw.as_bytes(), "test.mbox", 0, raw.len() as u64);
+        assert_eq!(idx.folder, "inbox");
+        assert!(!idx.is_spam, "Unexpected spam reason: {}", idx.spam_reason);
+        assert!(idx.auth_verified);
+    }
+
+    #[test]
+    fn allows_multi_domain_brand_rules() {
+        let raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example.com; dmarc=pass; spf=pass\r\n",
+            "From: PayPal Service <service@intl.paypal-communication.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Your monthly statement is ready\r\n",
+            "Message-ID: <pp123@intl.paypal-communication.com>\r\n",
+            "\r\n",
+            "View your account activity.\r\n"
+        );
+        let idx = parse_for_index(raw.as_bytes(), "test.mbox", 0, raw.len() as u64);
+        assert_eq!(idx.folder, "inbox");
+        assert!(!idx.is_spam, "Unexpected spam reason: {}", idx.spam_reason);
+        assert!(idx.auth_verified);
+
+        let fake = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example.com; dmarc=pass; spf=pass\r\n",
+            "From: PayPal Support <alert@paypal-verify.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Action required: account suspended\r\n",
+            "Message-ID: <ppfake@paypal-verify.example>\r\n",
+            "\r\n",
+            "Verify your account within 24 hours.\r\n"
+        );
+        let fake_idx = parse_for_index(fake.as_bytes(), "test.mbox", 0, fake.len() as u64);
+        assert_eq!(fake_idx.folder, "spam");
+        assert!(fake_idx.is_spam);
+        assert!(fake_idx.spam_reason.contains("PayPal"));
+
+        let custom: HashSet<String> = ["bank-regional.example".to_string()].into_iter().collect();
+        let regional_raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example.com; dmarc=pass; spf=pass\r\n",
+            "From: Credit Agricole Regional <noreply@mail.bank-regional.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Your statement is ready\r\n",
+            "Message-ID: <reg1@mail.bank-regional.example>\r\n",
+            "\r\n",
+            "View your statement.\r\n"
+        );
+        let reg_idx =
+            parse_for_index_with_custom(regional_raw.as_bytes(), "test.mbox", 0, regional_raw.len() as u64, &custom);
+        assert_eq!(reg_idx.folder, "inbox");
+        assert!(!reg_idx.is_spam);
+        assert!(reg_idx.auth_verified);
+    }
+
+    #[test]
+    fn allows_normal_personal_mail_about_refund() {
+        let raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "From: John Doe <john.doe@gmail.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Please confirm regarding the refund\r\n",
+            "Message-ID: <personal1@gmail.com>\r\n",
+            "\r\n",
+            "Hi, could you confirm whether you received the transfer?\r\n"
+        );
+        let idx = parse_for_index(raw.as_bytes(), "test.mbox", 0, raw.len() as u64);
+        assert_eq!(idx.folder, "inbox");
+        assert!(!idx.is_spam, "Unexpected spam reason: {}", idx.spam_reason);
+        assert!(!idx.auth_verified);
+    }
+
+    #[test]
+    fn detects_cyrillic_homoglyph_spoofing() {
+        let raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "From: P\u{0430}yPal <service@weird-host.xyz>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Action required\r\n",
+            "Message-ID: <cyr1@weird-host.xyz>\r\n",
+            "\r\n",
+            "Verify your account.\r\n"
+        );
+        let idx = parse_for_index(raw.as_bytes(), "test.mbox", 0, raw.len() as u64);
+        assert_eq!(idx.folder, "spam");
+        assert!(idx.is_spam);
+    }
+
+    #[test]
+    fn extracts_raw_headers_and_summary() {
+        let raw = b"From: Alice <alice@example.com>\r\nAuthentication-Results: mx; spf=pass\r\nSubject: Hi\r\n\r\nBody text here";
+        assert_eq!(
+            extract_raw_headers(raw),
+            "From: Alice <alice@example.com>\r\nAuthentication-Results: mx; spf=pass\r\nSubject: Hi"
+        );
+        let summary = summarize_headers(raw);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].label, "Authentication-Results");
+        assert_eq!(summary[0].tone, "ok");
+
+        let (folder, starred, is_spam, _) = classify_headers(b"X-Spam-Flag: YES\r\nDelivered-To: a@b.com\r\n\r\nhi");
+        assert_eq!(folder, "spam");
+        assert!(!starred);
+        assert!(is_spam);
+    }
 }
