@@ -5,6 +5,13 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag to build (e.g. v0.1.1)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -16,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -36,8 +45,9 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ github.event_name != 'workflow_call' && github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}},enable=${{ github.event_name != 'workflow_call' }}
+            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_call' && inputs.version != '' }}
 
       - name: Build and push (amd64 + arm64)
         uses: docker/build-push-action@v6
