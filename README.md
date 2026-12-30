@@ -1,8 +1,9 @@
-# MBOX Webmail
+# MailVault (`mbox-webmail`)
 
-**Ultra-lightweight, read-only webmail reader for `.mbox` archives — written in Rust.**  
-Built for fast, private, self-hosted email archives on any server, NAS, or container platform.
+**Ultra-lightweight, responsive webmail reader for `.mbox` archives — written in Rust.**  
+Built for fast, private, self-hosted email archives on desktop and mobile across any server, NAS, or container platform.
 
+[![Release](https://img.shields.io/github/v/release/Revine-dev/mbox-webmail?style=flat-square&label=Version&color=3b82f6)](https://github.com/Revine-dev/mbox-webmail/releases)
 ![Rust](https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white)
 ![Axum](https://img.shields.io/badge/Axum-0.7-18181b?style=flat-square)
 ![SQLite FTS5](https://img.shields.io/badge/SQLite-FTS5-09090b?style=flat-square&logo=sqlite&logoColor=white)
@@ -12,21 +13,22 @@ Built for fast, private, self-hosted email archives on any server, NAS, or conta
 
 ---
 
-## Why MBOX Webmail?
+## Why MailVault?
 
-Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundreds of megabytes of RAM. **MBOX Webmail** is a single static Rust binary that indexes your `.mbox` archive once into SQLite FTS5 and reads full email bodies & attachments straight from disk by byte offset — keeping idle CPU at **~0%** and memory around **15–30 MB**.
+Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundreds of megabytes of RAM. **MailVault** is a single static Rust binary that indexes your `.mbox` archive once into SQLite FTS5 and reads full email bodies, headers, and attachments straight from disk by byte offset — keeping idle CPU at **~0%** and memory around **15–30 MB**.
 
 ### Highlights
 
 | Feature | Details |
 | :--- | :--- |
-| **Gmail-Style Search** | 48px pill search bar with instant autocomplete (contacts, messages, recent searches), quick-filter chips (`From`, `Has attachment`, `Date`, `Starred`, `Spam`, `> 1 MB`), advanced search panel, and full operators (`from:`, `to:`, `subject:`, `after:`, `before:`, `has:attachment`, `filename:`, `larger:`, `smaller:`, `is:starred`, `is:spam`, `-exclude`) |
-| **Automatic Spam Folder & Warnings** | Routes high-confidence spam (`X-Pm-Spamscore >= 10`, `X-Pm-Spam-Action: spam`, `X-Spam-Flag: YES`, `DMARC` reject / `SPF+DKIM` failures, Gmail `Spam` label) directly out of **Inbox** into **Spam** (and excludes Spam from **All Mail**, just like Gmail/Proton), with 1-click **Not spam / Move to Spam** overrides and in-message warning banners |
-| **Gmail-Like Productivity** | Persistent **Starred** mailbox (preserved across `.mbox` reindexes), **conversation threads** linking related replies, and full keyboard shortcuts (`/` search, `j`/`k` navigate, `s` star, `g i/s/t/a` switch folders, `?` help) |
-| **Browser Drag & Drop Upload** | If no `.mbox` is detected on startup, prompts to drop/upload an `.mbox` directly in the browser — streams straight to disk with live progress and auto-indexes |
-| **Modern Minimal UI** | Obsidian dark & crisp light themes, glassmorphic surfaces, sender monograms, zero external CDNs |
+| **Gmail-Style Search** | Pill search bar in the top navbar with instant autocomplete (contacts, messages, recent searches), contextual quick-filter chips (`From`, `To`, `Subject`, `Has attachment`, `Date`, `Clear`), advanced search panel, and full operators (`from:`, `to:`, `subject:`, `after:`, `before:`, `has:attachment`, `filename:`, `ext:` / `filetype:`, `larger:` / `size:`, `smaller:`, `in:`, `is:starred`, `is:verified`, `is:unverified`, `is:archived`, `is:trash`, `is:spam`, `is:suspicious`, `-exclude` & negated operators like `-from:`, `-in:`, `-has:attachment`) |
+| **Phishing & Spam Protection** | Routes spam and spoofed emails (`X-Pm-Spamscore >= 10`, `X-Pm-Spam-Action: spam`, `X-Spam-Flag: YES`, `DMARC` reject / `SPF+DKIM` failures, Gmail `Spam` label, plus brand impersonation and homoglyph/confusable detection) directly out of **Inbox** into **Spam** (and excludes Spam from **All Mail**), with 1-click **Not spam / Move to Spam** overrides and in-message warning banners |
+| **Verified Brand Avatars** | Resolves official company logos over a caching SSRF-hardened HTTPS proxy (`/api/logo/:domain`) only when messages pass email authentication (`dmarc=pass` or aligned `dkim=pass`) and match an exact trusted domain allowlist; falls back to neutral gray icons for personal/unverified senders (or run `--offline-logos` / `OFFLINE_LOGOS=1` for zero external lookups) |
+| **Mobile-First Responsive UI** | Collapsible Proton-style mailbox navbar on desktop and matching slide-over drawer on mobile, compact message action bar (`Star`, `Move`, `View headers`, `Download .eml`, HTML/Plain switcher), and **Auto / Light / Dark** theme detection via `prefers-color-scheme` |
+| **Gmail-Like Productivity** | Multi-select checkboxes (`Shift+Click` range & Select All) with auto-adapting bulk action bar, persistent **Archive**, **Trash** (soft delete), and **Starred** mailboxes (preserved across `.mbox` reindexes), **conversation threads** linking related replies, **View headers** security inspector, and keyboard shortcuts (`/` search, `j`/`k` navigate, `Enter`/`o` open, `u`/`Esc` back, `s` star, `h` headers, `g i/s/e/t/x/a` switch folders, `?` help) |
+| **Manage `.mbox` Archives** | Browser drag-and-drop uploader (`POST /manage`) streaming straight to disk with live progress, import timestamps, custom archive display names (`/manage/rename`), manual reindex (`/reindex`), confirmation-modal removal (`/manage/delete`), and custom **Authorized Logo Domains** |
 | **Automatic Inbox & Sent** | Reads `X-Gmail-Labels` when present and falls back to delivery headers (`Delivered-To`, `Return-Path`, `X-Pm-Spamscore`, `Received`) — works with **multi-address / custom-domain Proton Mail exports** |
-| **Instant Full-Text Search** | Embedded SQLite **FTS5** searches subjects, senders, recipients, and message bodies in milliseconds |
+| **Instant Full-Text Search** | Embedded SQLite **FTS5** searches subjects, senders, recipients, attachment filenames, and message bodies in milliseconds |
 | **Zero Attachment Duplication** | Streams `.mbox` in O(1) RAM during indexing and fetches full bodies/attachments on demand via `seek()` |
 | **Safe Email Rendering** | HTML emails render inside a strictly sandboxed `<iframe sandbox="">` with CSP blocking scripts & remote tracking pixels, while still rendering inline `cid:` images |
 | **Container Hardened** | Non-root (`1000:1000`), `read_only: true` root filesystem, `cap_drop: ALL`, built-in `--healthcheck` CLI flag (no `curl`/`wget`), and `/health` JSON endpoint |
@@ -54,7 +56,7 @@ Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundr
    │  Rust Core (mail-parser) │ ──▶ SQLite FTS5 index (headers + text + byte offsets)
    └──────────────────────────┘
           │
-          ▼  On-demand O(1) seek() for full HTML, cid: images, attachments & .eml
+          ▼  On-demand O(1) seek() for full HTML, cid: images, headers, attachments & .eml
    ┌──────────────────────────┐
    │  Axum Web Server (:8080) │ ──▶ Reverse Proxy (HTTPS + Auth) or Direct LAN
    └──────────────────────────┘
@@ -114,22 +116,31 @@ No manual address list required — works even if your account owns multiple ema
 | `DB_PATH` | `--db` | `/data/db/mail.db` | SQLite FTS5 index path (must be writable) |
 | `HOST` | `--host` | `0.0.0.0` | Bind address |
 | `PORT` | `--port` | `8080` | HTTP port |
+| `OFFLINE_LOGOS` | `--offline-logos` | `false` (`0`) | Set to `1`/`true` (or pass `--offline-logos`) to disable outbound company logo fetches |
 | `BASIC_AUTH_USER` | — | *(disabled)* | Optional Basic Auth username *(leave empty behind an auth proxy)* |
 | `BASIC_AUTH_PASS` | — | *(disabled)* | Optional Basic Auth password |
 | `RUST_LOG` | — | `mbox_webmail=info` | Log level (`debug`, `info`, `warn`, `error`) |
 
 ### Endpoints
 
-- `GET /` — Mailbox list (`?folder=inbox|sent|starred|spam|all&q=...&page=1`)
-- `GET /msg/:id` — Message viewer (`?view=html|text`) with thread history
+*(All mutating `POST` routes require same-origin headers and a valid per-instance CSRF token via `X-CSRF-Token` or `_csrf`.)*
+
+- `GET /` — Mailbox list (`?folder=inbox|sent|archive|starred|spam|trash|all&q=...&page=1`)
+- `GET /msg/:id` — Message viewer (`?view=html|text&allow_external=1`) with thread history & security summary
+- `GET /headers/:id` — Raw RFC 5322 headers (`?format=json` for structured highlights + raw text)
 - `GET /att/:id/:idx` — Attachment download
 - `GET /raw/:id` — Raw `.eml` download
-- `GET /upload` & `POST /upload` — Browser `.mbox` drag & drop uploader (streams directly to disk with no body size limit)
-- `GET /api/suggest?q=...` — Live autocomplete suggestions (contacts + messages)
-- `POST /api/star/:id` — Persistent star toggle
-- `POST /api/move/:id` — Move message between `inbox` and `spam` (persisted across reindexes)
+- `GET /manage` & `POST /manage` — Browser `.mbox` drag & drop uploader, archive manager, and custom logo domain manager (`GET /upload` redirects to `/manage`)
+- `POST /manage/rename` — Save custom archive display name
+- `POST /manage/delete` — Remove uploaded `.mbox` archive and purge its indexed rows
+- `POST /manage/logo-domains/add` & `POST /manage/logo-domains/delete` — Authorize or revoke private company domains for verified brand logo loading
 - `POST /reindex` — Trigger background re-index
-- `GET /health` — Health JSON (`{"status":"ok","indexing":false,"inbox":...,"sent":...,"starred":...,"total":...}`)
+- `GET /api/suggest?q=...` — Live autocomplete suggestions (contacts + messages)
+- `GET /api/logo/:domain` — SSRF-hardened, SQLite-cached raster logo proxy for exact built-in allowlisted or user-authorized custom domains (`403` otherwise; `404` on uncached domains when `--offline-logos` / `OFFLINE_LOGOS=1` is set)
+- `POST /api/star/:id` — Persistent star toggle
+- `POST /api/move/:id` — Move message between `inbox`, `archive`, `spam`, `trash`, or `restore` (persisted across reindexes)
+- `POST /api/batch` — Apply bulk action (`star`, `unstar`, `archive`, `inbox`, `spam`, `trash`, or `restore`) to selected message IDs
+- `GET /health` — Health JSON (`{"status":"ok","indexing":false,"inbox":...,"sent":...,"starred":...,"spam":...,"total":...}`)
 
 ---
 
@@ -138,7 +149,19 @@ No manual address list required — works even if your account owns multiple ema
 - **Read-only archive mount:** Your `.mbox` files are mounted `:ro` and never modified.
 - **Sandboxed HTML emails:** Rendered inside `<iframe sandbox="">` with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:;` — blocks JavaScript, forms, popups, and remote tracking pixels.
 - **Auto-disabled remote URLs on Spam:** For any flagged spam or suspicious email, remote `href`/`src`/`action` URLs in HTML are neutralized (unclickable, struck through with `[link blocked]`) and plain-text links are defanged (`hxxps://`) until you mark the message **Not spam**.
+- **CSRF & Same-Origin protection:** Generates a 256-bit random token per server instance and validates `Sec-Fetch-Site`, `Origin`/`Referer` vs `Host`, `X-CSRF-Token`, and form `_csrf` fields across all `POST` endpoints.
+- **Hardened logo proxy:** Never leaks client IP/cookies to external domains, enforces `auth_verified` (`dmarc=pass` or aligned `dkim=pass`) plus an exact domain allowlist (blocking punycode and lookalike TLDs), rejects non-public DNS resolutions, and validates raster image magic bytes (`nosniff`, `CSP: default-src 'none'`).
 - **Hardened container:** Runs as UID/GID `1000`, `read_only: true`, `no-new-privileges:true`, and `cap_drop: ALL`.
+
+---
+
+## Building API Documentation
+
+Generate local Rustdoc documentation for all modules with:
+
+```bash
+cargo doc --no-deps --open
+```
 
 ---
 
