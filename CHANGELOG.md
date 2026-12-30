@@ -1,0 +1,9 @@
+# Changelog
+
+## [0.2.0](https://github.com/Revine-dev/mbox-webmail/compare/mbox-webmail-v0.1.0...mbox-webmail-v0.2.0) (2026-12-30)
+
+
+### Features
+
+* add global trusted-sender spam exceptions and block flagged spam attachments ([3c48a3b](https://github.com/Revine-dev/mbox-webmail/commit/3c48a3b2cc3559cc2758a181719485e6c57c0d94))
+* add MailVault responsive UI, phishing detection, brand avatars, archive manager, and CSRF protection ([723b911](https://github.com/Revine-dev/mbox-webmail/commit/723b9111409f8dcba68f55d5f8c0bb478760dccb))
