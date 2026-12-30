@@ -1,0 +1,33 @@
+# Local testing compose file
+# Drop your export.mbox into ./mbox/ and run: docker compose up --build
+
+services:
+  mbox-webmail:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mbox-webmail:local
+    container_name: mbox-webmail
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    cpus: 1.0
+    ports:
+      - "8080:8080"
+    environment:
+      - TZ=UTC
+      - MBOX_PATH=/data/mbox
+      - DB_PATH=/data/db/mail.db
+      # Optional Basic Auth (leave empty if using a reverse proxy with SSO/2FA):
+      # - BASIC_AUTH_USER=admin
+      # - BASIC_AUTH_PASS=changeme
+    volumes:
+      - ./mbox:/data/mbox:ro
+      - ./data:/data/db:rw

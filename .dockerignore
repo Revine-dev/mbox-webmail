@@ -1,0 +1,8 @@
+target/
+data/
+mbox/
+.git/
+*.db
+*.db-wal
+*.db-shm
+*.mbox
