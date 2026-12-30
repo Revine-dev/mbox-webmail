@@ -1,22 +1,14 @@
-<div align="center">
-
-<br />
-
 # MBOX Webmail
 
 **Ultra-lightweight, read-only webmail reader for `.mbox` archives — written in Rust.**  
 Built for fast, private, self-hosted email archives on any server, NAS, or container platform.
 
-<p>
-  <img src="https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/Axum-0.7-18181b?style=flat-square" alt="Axum" />
-  <img src="https://img.shields.io/badge/SQLite-FTS5-09090b?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite FTS5" />
-  <img src="https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-6366f1?style=flat-square" alt="Multi-Arch" />
-  <img src="https://img.shields.io/badge/Docker-Ready-22c55e?style=flat-square&logo=docker&logoColor=white" alt="Docker Ready" />
-  <img src="https://img.shields.io/badge/License-MIT-52525b?style=flat-square" alt="MIT License" />
-</p>
-
-</div>
+![Rust](https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white)
+![Axum](https://img.shields.io/badge/Axum-0.7-18181b?style=flat-square)
+![SQLite FTS5](https://img.shields.io/badge/SQLite-FTS5-09090b?style=flat-square&logo=sqlite&logoColor=white)
+![Multi-Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-6366f1?style=flat-square)
+![Docker Ready](https://img.shields.io/badge/Docker-Ready-22c55e?style=flat-square&logo=docker&logoColor=white)
+![MIT License](https://img.shields.io/badge/License-MIT-52525b?style=flat-square)
 
 ---
 
