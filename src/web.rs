@@ -117,6 +117,8 @@ pub struct UploadParams {
     pub renamed: Option<u8>,
     pub logo_added: Option<u8>,
     pub logo_removed: Option<u8>,
+    pub exc_added: Option<u8>,
+    pub exc_removed: Option<u8>,
     pub err: Option<String>,
 }
 
@@ -124,6 +126,14 @@ pub struct UploadParams {
 #[derive(Deserialize)]
 pub struct LogoDomainForm {
     pub domain: String,
+    #[serde(default)]
+    pub _csrf: String,
+}
+
+/// Form payload for adding or removing a global trusted-sender spam exception (`POST /manage/exceptions/*`).
+#[derive(Deserialize)]
+pub struct SpamExceptionForm {
+    pub pattern: String,
     #[serde(default)]
     pub _csrf: String,
 }
@@ -176,11 +186,17 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/manage/logo-domains/delete",
             post(handle_delete_logo_domain),
         )
+        .route("/manage/exceptions/add", post(handle_add_spam_exception))
+        .route(
+            "/manage/exceptions/delete",
+            post(handle_delete_spam_exception),
+        )
         .route("/reindex", post(handle_reindex))
         .route("/api/suggest", get(handle_suggest))
         .route("/api/logo/:domain", get(handle_logo))
         .route("/api/star/:id", post(handle_toggle_star))
         .route("/api/move/:id", post(handle_move_folder))
+        .route("/api/trust-sender/:id", post(handle_trust_sender))
         .route("/api/batch", post(handle_batch))
         .route("/favicon.svg", get(handle_favicon_svg))
         .route("/favicon.ico", get(handle_favicon_ico))
@@ -455,6 +471,24 @@ async fn handle_batch(
     }
 }
 
+async fn handle_trust_sender(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::trust_sender_for_message(&db_path, id)).await {
+        Ok(Ok(Ok(pattern))) => (StatusCode::OK, Json(json!({ "trusted": pattern }))).into_response(),
+        Ok(Ok(Err("notfound"))) => (StatusCode::NOT_FOUND, "Message not found").into_response(),
+        Ok(Ok(Err("auth_failed"))) => (
+            StatusCode::BAD_REQUEST,
+            "Cannot globally trust senders failing DMARC or DKIM authentication",
+        )
+            .into_response(),
+        Ok(Ok(Err(_))) => (StatusCode::BAD_REQUEST, "Sender address cannot be trusted").into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+    }
+}
+
 async fn handle_reindex(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -553,11 +587,12 @@ async fn handle_upload_page(
     let mbox_path = state.mbox_path.clone();
     let upload_dir = state.upload_dir.clone();
 
-    let (counts, files, custom_domains) = tokio::task::spawn_blocking(move || {
+    let (counts, files, custom_domains, spam_exceptions) = tokio::task::spawn_blocking(move || {
         let counts = db::get_counts(&db_path).unwrap_or_default();
         let msg_counts = db::get_file_message_counts(&db_path).unwrap_or_default();
         let aliases = db::get_archive_aliases(&db_path).unwrap_or_default();
         let custom_domains = db::list_custom_logo_domains(&db_path).unwrap_or_default();
+        let spam_exceptions = db::list_spam_exceptions(&db_path).unwrap_or_default();
         let mut all_files = Vec::new();
         for (source, root) in [("mbox", mbox_path), ("upload", upload_dir)] {
             if let Ok(list) = discover_mbox_files(&root) {
@@ -588,7 +623,7 @@ async fn handle_upload_page(
                 }
             }
         }
-        (counts, all_files, custom_domains)
+        (counts, all_files, custom_domains, spam_exceptions)
     })
     .await
     .unwrap_or_default();
@@ -604,6 +639,12 @@ async fn handle_upload_page(
     } else if params.logo_removed == Some(1) {
         r##"<div class="alert-banner ok">Authorized logo domain removed and cached icon cleared.</div>"##
             .to_string()
+    } else if params.exc_added == Some(1) {
+        r##"<div class="alert-banner ok">Trusted sender rule added. Future and matching messages bypass spam warnings (unless DMARC/DKIM fails).</div>"##
+            .to_string()
+    } else if params.exc_removed == Some(1) {
+        r##"<div class="alert-banner ok">Trusted sender rule removed and matching spam-flagged messages restored to Spam.</div>"##
+            .to_string()
     } else if let Some(err) = params.err.as_deref() {
         let msg = match err {
             "readonly" => "Cannot remove this archive because its storage directory is mounted read-only.",
@@ -612,6 +653,8 @@ async fn handle_upload_page(
             "rename_failed" => "Failed renaming the archive.",
             "bad_logo_domain" => "Enter a valid company domain (e.g. mybank.example). IP addresses, Punycode, and personal webmail providers are not allowed.",
             "logo_failed" => "Failed updating authorized logo domains.",
+            "bad_exception" => "Enter a valid email address (e.g. friend@gmail.com) or company domain (e.g. company.example). Bare personal domains, wildcards, IPs, and Punycode are not allowed.",
+            "exc_failed" => "Failed updating trusted sender exceptions.",
             _ => "Failed removing the archive from disk.",
         };
         format!(r##"<div class="alert-banner warn">{}</div>"##, esc(msg))
@@ -757,6 +800,62 @@ async fn handle_upload_page(
     }
     logos_html.push_str("</section>");
 
+    let mut exceptions_html = format!(
+        r##"<section class="surface files-card">
+  <div class="files-head">Trusted Senders — Global Exceptions ({count})</div>
+  <form method="post" action="/manage/exceptions/add" class="domain-form">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <input type="text" name="pattern" class="domain-input" placeholder="Email (friend@gmail.com) or company domain (company.example)" required autocomplete="off" spellcheck="false">
+    <button type="submit" class="btn primary">Trust sender</button>
+  </form>
+  <p class="domain-note">Exempts matching messages from &ldquo;Be careful with this message&rdquo; warnings and keeps them out of Spam &mdash; except when DMARC or DKIM explicitly fails.</p>"##,
+        count = spam_exceptions.len(),
+        csrf = esc(&state.csrf_token),
+    );
+    for pat in &spam_exceptions {
+        let kind = if pat.contains('@') {
+            "Exact email exception"
+        } else {
+            "Company domain exception"
+        };
+        let logo_img = if !pat.contains('@')
+            && (brands::is_trusted_company_domain(pat) || custom_domains.contains(pat))
+        {
+            render_logo_img(pat, state.fetch_logos)
+        } else {
+            String::new()
+        };
+        let exc_av = format!(
+            r##"<span class="avatar av-service" aria-hidden="true">{svg}{img}</span>"##,
+            svg = ICON_SHIELD_CHECK,
+            img = logo_img,
+        );
+        exceptions_html.push_str(&format!(
+            r##"<div class="file-row">
+  <div class="file-left">
+    {ic}
+    <div class="file-info">
+      <span class="file-name mono">{pat}</span>
+      <span class="file-meta">{kind}</span>
+    </div>
+  </div>
+  <div class="file-actions" style="width:auto">
+    <form method="post" action="/manage/exceptions/delete" class="inline-form" data-confirm-remove="{pat}" data-confirm-meta="{kind}" data-confirm-title="Remove trusted exception?" data-confirm-desc="from Trusted Senders. Previously flagged messages from this sender will return to Spam." data-confirm-btn="Remove exception">
+      <input type="hidden" name="_csrf" value="{csrf}">
+      <input type="hidden" name="pattern" value="{pat}">
+      <button type="submit" class="btn sm danger" title="Remove {pat}">{icon_trash}<span>Remove</span></button>
+    </form>
+  </div>
+</div>"##,
+            ic = exc_av,
+            pat = esc(pat),
+            kind = kind,
+            csrf = esc(&state.csrf_token),
+            icon_trash = ICON_TRASH,
+        ));
+    }
+    exceptions_html.push_str("</section>");
+
     let content = format!(
         r##"<header class="topbar">
   <div class="topbar-title">
@@ -772,7 +871,8 @@ async fn handle_upload_page(
 {notice_html}
 <section class="surface">{widget}</section>
 {files_html}
-{logos_html}"##,
+{logos_html}
+{exceptions_html}"##,
         page_heading = page_heading,
         page_sub = page_sub,
         reindex_btn = reindex_btn,
@@ -943,6 +1043,43 @@ async fn handle_delete_logo_domain(
     {
         Ok(Ok(())) => Redirect::to("/manage?logo_removed=1").into_response(),
         _ => Redirect::to("/manage?err=logo_failed").into_response(),
+    }
+}
+
+async fn handle_add_spam_exception(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SpamExceptionForm>,
+) -> Response {
+    if !verify_csrf_token(&state, &headers, Some(&form._csrf)) {
+        return (StatusCode::FORBIDDEN, "Invalid or missing CSRF token").into_response();
+    }
+    let Some(pattern) = brands::normalize_spam_exception(&form.pattern) else {
+        return Redirect::to("/manage?err=bad_exception").into_response();
+    };
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::add_spam_exception(&db_path, &pattern)).await {
+        Ok(Ok(_)) => Redirect::to("/manage?exc_added=1").into_response(),
+        _ => Redirect::to("/manage?err=exc_failed").into_response(),
+    }
+}
+
+async fn handle_delete_spam_exception(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SpamExceptionForm>,
+) -> Response {
+    if !verify_csrf_token(&state, &headers, Some(&form._csrf)) {
+        return (StatusCode::FORBIDDEN, "Invalid or missing CSRF token").into_response();
+    }
+    let pattern = form.pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() {
+        return Redirect::to("/manage?err=bad_exception").into_response();
+    }
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::remove_spam_exception(&db_path, &pattern)).await {
+        Ok(Ok(())) => Redirect::to("/manage?exc_removed=1").into_response(),
+        _ => Redirect::to("/manage?err=exc_failed").into_response(),
     }
 }
 
@@ -1471,9 +1608,10 @@ async fn handle_list(
     <span id="bulk-count" class="bulk-count">0 selected</span>
   </div>
   <div id="bulk-actions" class="bulk-actions"></div>
-  <button type="button" id="bulk-clear" class="btn ghost sm" title="Clear selection (Esc)">Clear</button>
+  <button type="button" id="bulk-clear" class="btn ghost sm bulk-clear" aria-label="Clear selection" title="Clear selection (Esc)">{icon_close}</button>
 </div>"##,
             icon_check = ICON_CHECK,
+            icon_close = ICON_CLOSE,
         )
     } else {
         String::new()
@@ -1608,20 +1746,33 @@ async fn handle_msg(
     let allow_external = params.allow_external == Some(1);
     let allow_qs = if allow_external { "&allow_external=1" } else { "" };
     let back_href = format!("/?folder={}&q={}&page={}", back_folder, back_q, back_page);
+    let is_flagged_spam = loc.is_spam || loc.folder == "spam";
+    let block_external = is_flagged_spam && !allow_external;
 
     let mut att_html = String::new();
     if !rendered.attachments.is_empty() {
         att_html.push_str(r##"<div class="atts">"##);
         for a in &rendered.attachments {
-            att_html.push_str(&format!(
-                r##"<a class="att-chip" href="/att/{}/{}" title="{}">{icon}<span class="att-name">{}</span><span class="att-size">{}</span></a>"##,
-                loc.id,
-                a.index,
-                esc(&a.content_type),
-                esc(&a.filename),
-                format_size(a.size),
-                icon = ICON_CLIP,
-            ));
+            if block_external {
+                att_html.push_str(&format!(
+                    r##"<span class="att-chip att-blocked" aria-disabled="true" title="Download disabled while external content is blocked ({ct})">{icon}<span class="att-name">{name}</span><span class="att-size">{size}</span><span class="att-blocked-tag">Blocked</span></span>"##,
+                    ct = esc(&a.content_type),
+                    name = esc(&a.filename),
+                    size = format_size(a.size),
+                    icon = ICON_CLIP,
+                ));
+            } else {
+                att_html.push_str(&format!(
+                    r##"<a class="att-chip" href="/att/{id}/{idx}{qs}" title="{ct}">{icon}<span class="att-name">{name}</span><span class="att-size">{size}</span></a>"##,
+                    id = loc.id,
+                    idx = a.index,
+                    qs = if is_flagged_spam { "?allow_external=1" } else { "" },
+                    ct = esc(&a.content_type),
+                    name = esc(&a.filename),
+                    size = format_size(a.size),
+                    icon = ICON_CLIP,
+                ));
+            }
         }
         att_html.push_str("</div>");
     }
@@ -1660,9 +1811,6 @@ async fn handle_msg(
     } else {
         (String::new(), String::new())
     };
-
-    let is_flagged_spam = loc.is_spam || loc.folder == "spam";
-    let block_external = is_flagged_spam && !allow_external;
 
     let body_view = if let (Some(html_body), false) = (&rendered.html_body, prefer_text) {
         let safe_html = if block_external {
@@ -1732,38 +1880,56 @@ async fn handle_msg(
         let cur_view = if prefer_text { "text" } else { "html" };
         let external_btn = if allow_external {
             format!(
-                r##"<a class="btn ghost spam-action" href="/msg/{id}?folder={f}&q={q}&page={p}&view={v}">Block external content</a>"##,
+                r##"<a class="btn ghost spam-action" href="/msg/{id}?folder={f}&q={q}&page={p}&view={v}">{ic}<span>Block external content</span></a>"##,
                 id = loc.id,
                 f = back_folder,
                 q = back_q,
                 p = back_page,
                 v = cur_view,
+                ic = ICON_EYE_OFF,
             )
         } else {
             format!(
-                r##"<a class="btn ghost spam-action" href="/msg/{id}?folder={f}&q={q}&page={p}&view={v}&allow_external=1">Load external content</a>"##,
+                r##"<a class="btn ghost spam-action" href="/msg/{id}?folder={f}&q={q}&page={p}&view={v}&allow_external=1">{ic}<span>Load external content</span></a>"##,
                 id = loc.id,
                 f = back_folder,
                 q = back_q,
                 p = back_page,
                 v = cur_view,
+                ic = ICON_EYE,
             )
         };
         let links_note = if allow_external {
-            "External content and remote links temporarily enabled for this view (message stays marked as spam)."
+            "External content, remote links, and attachments temporarily enabled for this view (message stays marked as spam)."
         } else {
-            "Remote links, forms, and external media have been automatically disabled."
+            "Remote links, forms, attachments, and external media have been automatically disabled."
         };
         let action_btn = if loc.folder == "spam" {
             format!(
-                r##"<button type="button" class="btn ghost spam-action" data-move-id="{}" data-move-to="inbox">Not spam</button>"##,
-                loc.id
+                r##"<button type="button" class="btn ghost spam-action" data-move-id="{}" data-move-to="inbox">{ic}<span>Not spam</span></button>"##,
+                loc.id,
+                ic = ICON_INBOX,
             )
         } else {
             format!(
-                r##"<button type="button" class="btn ghost spam-action" data-move-id="{}" data-move-to="spam">Move to Spam</button>"##,
-                loc.id
+                r##"<button type="button" class="btn ghost spam-action" data-move-id="{}" data-move-to="spam">{ic}<span>Move to Spam</span></button>"##,
+                loc.id,
+                ic = ICON_WARN,
             )
+        };
+        let trust_btn = if !brands::spam_reason_indicates_auth_failure(&loc.spam_reason) {
+            brands::extract_sender_email(&rendered.sender)
+                .map(|email| {
+                    format!(
+                        r##"<button type="button" class="btn ghost spam-action" data-trust-id="{id}" title="Always trust {email} across the mailbox">{ic}<span>Trust sender</span></button>"##,
+                        id = loc.id,
+                        email = esc(&email),
+                        ic = ICON_SHIELD_CHECK,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
         };
         format!(
             r##"<div class="spam-warn">
@@ -1772,12 +1938,13 @@ async fn handle_msg(
     <strong>Be careful with this message</strong>
     <p>{reason}. {links_note}</p>
   </div>
-  <div class="spam-warn-actions">{external_btn}{action_btn}</div>
+  <div class="spam-warn-actions">{external_btn}{trust_btn}{action_btn}</div>
 </div>"##,
             icon = ICON_WARN,
             reason = esc(&reason),
             links_note = links_note,
             external_btn = external_btn,
+            trust_btn = trust_btn,
             action_btn = action_btn,
         )
     } else {
@@ -1996,6 +2163,7 @@ async fn handle_headers(
 async fn handle_att(
     State(state): State<Arc<AppState>>,
     AxumPath((id, idx)): AxumPath<(i64, usize)>,
+    Query(params): Query<MsgParams>,
 ) -> Response {
     let db_path = state.db_path.clone();
     let loc = match tokio::task::spawn_blocking(move || db::get_message_location(&db_path, id))
@@ -2004,6 +2172,15 @@ async fn handle_att(
         Ok(Ok(Some(l))) => l,
         _ => return (StatusCode::NOT_FOUND, "Message not found").into_response(),
     };
+
+    let is_flagged_spam = loc.is_spam || loc.folder == "spam";
+    if is_flagged_spam && params.allow_external != Some(1) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Attachments are blocked on flagged messages unless external content is allowed",
+        )
+            .into_response();
+    }
 
     let src_path = PathBuf::from(&loc.source_file);
     let m_off = loc.mbox_offset;
@@ -2372,6 +2549,9 @@ const ICON_AV_SERVICE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="c
 const ICON_ARCHIVE: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>"##;
 const ICON_CHECK: &str = r##"<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"##;
 const ICON_GLOBE: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##;
+const ICON_SHIELD_CHECK: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6L12 3Z"/><polyline points="9 12 11 14 15 10"/></svg>"##;
+const ICON_EYE: &str = r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>"##;
+const ICON_EYE_OFF: &str = r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>"##;
 const ICON_AV_SPAM: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6L12 3Z"/><line x1="12" y1="8.5" x2="12" y2="12.5"/><line x1="12" y1="15.8" x2="12.01" y2="15.8"/></svg>"##;
 
 const CSS: &str = r##"
@@ -2763,19 +2943,25 @@ html[data-theme="light"] .chip.active{color:#4338ca;border-color:rgba(79,70,229,
 .list-head h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-.025em}
 .bulk-bar{
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
-  padding:6px 10px;margin-bottom:10px;border-radius:12px;
+  padding:8px 10px;margin-bottom:10px;border-radius:12px;
   background:var(--surface);border:1px solid rgba(99,102,241,.42);
   box-shadow:var(--shadow);
 }
-.bulk-left{display:flex;align-items:center;gap:6px;min-width:0}
+.bulk-left{order:1;display:flex;align-items:center;gap:6px;min-width:0}
+.bulk-clear{order:2;margin-left:auto;width:32px;min-height:32px;padding:0;flex-shrink:0}
 .bulk-count{font-family:var(--mono);font-size:12px;font-weight:600;color:var(--text);white-space:nowrap}
-.bulk-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;flex:1;min-width:0}
+.bulk-actions{
+  order:3;flex:1 0 100%;width:100%;min-width:0;
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:6px;
+}
 .bulk-btn{
-  display:inline-flex;align-items:center;gap:5px;min-height:30px;padding:4px 10px;border-radius:8px;
-  font-size:12px;font-weight:500;font-family:var(--sans);cursor:pointer;white-space:nowrap;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  width:100%;min-width:0;max-width:100%;overflow:hidden;min-height:36px;padding:6px 10px;border-radius:8px;
+  font-size:12.5px;font-weight:500;font-family:var(--sans);cursor:pointer;white-space:nowrap;
   background:var(--pill-bg);color:var(--text);border:1px solid var(--border);
   transition:background .12s ease,border-color .12s ease,color .12s ease;
 }
+.bulk-btn span{overflow:hidden;text-overflow:ellipsis}
 .bulk-btn svg{width:13px;height:13px;flex-shrink:0}
 .bulk-btn[data-batch-action="unstar"] svg{fill:#f59e0b;stroke:#f59e0b}
 .bulk-btn:hover{background:var(--surface-hover);border-color:var(--border-strong)}
@@ -2820,7 +3006,7 @@ html[data-theme="light"] .bulk-btn.danger{color:#dc2626;border-color:rgba(220,38
 /* Mobile-first Email Rows */
 .row{
   display:flex;align-items:flex-start;gap:4px;
-  padding:11px 12px;
+  padding:10px 10px 10px 6px;
   border-bottom:1px solid var(--border);
   transition:background .12s ease;
 }
@@ -2844,11 +3030,11 @@ html[data-theme="light"] .bulk-btn.danger{color:#dc2626;border-color:rgba(220,38
 
 .row-link{
   flex:1;min-width:0;
-  display:grid;grid-template-columns:minmax(0,1fr) auto;
+  display:grid;grid-template-columns:minmax(0,1fr);
   gap:4px 10px;align-items:center;
 }
-.who{grid-column:1;display:flex;align-items:center;gap:8px;min-width:0}
-.who-name{font-size:14px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who{grid-column:1 / -1;grid-row:1;display:flex;align-items:center;gap:7px;min-width:0}
+.who-name{font-size:14px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .to-tag{
   font-family:var(--mono);font-size:10px;text-transform:uppercase;
   color:var(--text-3);border:1px solid var(--border);padding:1px 5px;border-radius:4px;flex-shrink:0;
@@ -2856,9 +3042,13 @@ html[data-theme="light"] .bulk-btn.danger{color:#dc2626;border-color:rgba(220,38
 
 .avatar{
   position:relative;
-  width:28px;height:28px;border-radius:8px;flex-shrink:0;display:grid;place-items:center;
-  font-size:10.5px;font-weight:600;letter-spacing:-.02em;
+  width:24px;height:24px;border-radius:7px;flex-shrink:0;display:grid;place-items:center;
+  font-size:10px;font-weight:600;letter-spacing:-.02em;
   border:1px solid rgba(255,255,255,.11);overflow:hidden;
+}
+@media(min-width:360px){
+  .who{gap:8px}
+  .avatar{width:28px;height:28px;border-radius:8px;font-size:10.5px}
 }
 .avatar.lg{width:38px;height:38px;border-radius:10px;font-size:13px}
 .avatar svg{width:15px;height:15px;display:block;transition:opacity .16s ease}
@@ -2901,13 +3091,18 @@ html[data-theme="light"] .avatar.av-spam{
   background:#fee2e2;color:#dc2626;border-color:rgba(220,38,38,.25);
 }
 
-.meta-col{grid-column:2;grid-row:1;display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.meta-col{grid-column:1 / -1;grid-row:3;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding-top:2px}
 .clip{color:var(--text-3);display:flex}
 .date{font-family:var(--mono);font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums;white-space:nowrap}
 
 .content-col{
-  grid-column:1 / -1;
+  grid-column:1 / -1;grid-row:2;
   display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 7px;min-width:0;
+}
+@media(min-width:440px){
+  .row-link{grid-template-columns:minmax(0,1fr) auto}
+  .who{grid-column:1}
+  .meta-col{grid-column:2;grid-row:1;justify-content:flex-end;padding-top:0}
 }
 .subj{
   font-size:13.5px;font-weight:500;color:var(--text);
@@ -2944,7 +3139,7 @@ html[data-theme="light"] .pill-trash{color:#b91c1c;border-color:rgba(220,38,38,.
   color:var(--text);
 }
 .spam-warn-body{flex:1;min-width:200px}
-.spam-warn-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:8px;width:100%}
+.spam-warn-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;width:100%}
 .spam-action{width:100%}
 .spam-warn-ic{
   width:32px;height:32px;border-radius:9px;flex-shrink:0;
@@ -3017,13 +3212,14 @@ html[data-theme="light"] .alert-banner.warn{color:#92400e}
 .files-card{margin-top:16px}
 .files-head{padding:11px 16px;font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-3);border-bottom:1px solid var(--border)}
 .file-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 14px;border-bottom:1px solid var(--border);font-size:13px}
-.thread-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border-bottom:1px solid var(--border);font-size:13px}
+.thread-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;padding:11px 14px;border-bottom:1px solid var(--border);font-size:13px}
 .thread-row .pill{justify-content:center;width:calc(5ch + 34px);text-align:center}
 .file-row:last-child,.thread-row:last-child{border-bottom:0}
 .thread-row:hover{background:var(--surface-hover)}
 .thread-row.current{background:var(--accent-soft)}
-.thread-who{font-weight:500;color:var(--text);white-space:nowrap;max-width:120px;overflow:hidden;text-overflow:ellipsis}
-.thread-subj{flex:1;min-width:0;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thread-who{font-weight:500;color:var(--text);white-space:nowrap;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.thread-subj{flex:1 0 100%;order:3;min-width:0;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thread-row .date{margin-left:auto;flex-shrink:0}
 .file-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 200px}
 .file-left > svg{width:15px;height:15px;flex-shrink:0;color:var(--text-2)}
 .file-info{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -3130,6 +3326,14 @@ html[data-theme="light"] .alert-banner.warn{color:#92400e}
 .atts{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px 14px;border-top:1px solid var(--border);background:rgba(255,255,255,.015)}
 .att-chip{display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:6px 11px;border-radius:9px;font-size:12.5px;background:var(--surface);border:1px solid var(--border);color:var(--text);transition:border-color .15s ease,background .15s ease}
 .att-chip:hover{border-color:var(--border-strong);background:var(--surface-hover)}
+.att-chip.att-blocked{opacity:.72;cursor:not-allowed;border-style:dashed;border-color:rgba(245,158,11,.42);color:var(--text-2)}
+.att-chip.att-blocked:hover{border-color:rgba(245,158,11,.42);background:var(--surface)}
+.att-blocked-tag{
+  font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:.03em;
+  padding:1px 6px;border-radius:999px;border:1px solid rgba(245,158,11,.4);
+  background:rgba(245,158,11,.12);color:#fcd34d;flex-shrink:0;
+}
+html[data-theme="light"] .att-blocked-tag{color:#b45309}
 .att-name{max-width:190px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .att-size{font-family:var(--mono);font-size:11px;color:var(--text-3)}
 
@@ -3234,6 +3438,11 @@ html[data-theme="light"] .modal-ic.accent{color:#4338ca;border-color:rgba(79,70,
   .spam-warn{align-items:center;padding:14px 18px}
   .spam-warn-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:auto}
   .spam-action{width:auto}
+  .bulk-bar{padding:6px 10px}
+  .bulk-left{order:0}
+  .bulk-clear{order:0;margin-left:0;width:30px;min-height:30px}
+  .bulk-actions{order:0;flex:1 1 auto;width:auto;display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+  .bulk-btn{width:auto;min-height:30px;padding:4px 10px;font-size:12px;justify-content:flex-start}
   .topbar-actions{display:flex;align-items:center;gap:8px;width:auto}
   .topbar-actions .btn,.topbar-actions form{width:auto}
   .file-actions{width:auto;justify-content:flex-end}
@@ -3254,7 +3463,10 @@ html[data-theme="light"] .modal-ic.accent{color:#4338ca;border-color:rgba(79,70,
   .upload-wrap{padding:36px 24px}
   .dropzone{padding:42px 28px}
   .topbar h1{font-size:22px}
-  .thread-who{max-width:200px}
+  .thread-row{flex-wrap:nowrap;gap:10px}
+  .thread-who{flex:0 1 auto;max-width:200px}
+  .thread-subj{flex:1;order:0}
+  .thread-row .date{margin-left:0}
   .btn.sm{min-height:30px;padding:4px 10px;font-size:12px;border-radius:8px}
 }
 
@@ -3332,7 +3544,7 @@ html[data-theme="light"] .modal-ic.accent{color:#4338ca;border-color:rgba(79,70,
   .meta-col{grid-column:auto;grid-row:auto;gap:8px}
   .date{font-size:11.5px}
   .content-col{
-    grid-column:auto;flex-wrap:nowrap;align-items:baseline;gap:8px;
+    grid-column:auto;grid-row:auto;flex-wrap:nowrap;align-items:baseline;gap:8px;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   }
   .subj{flex-shrink:0;max-width:55%}
@@ -3993,6 +4205,24 @@ const JS: &str = r##"
           window.location.href = back ? back.getAttribute('href') : ('/?folder=' + target);
         }
       });
+    });
+  });
+
+  // One-click global trust exception for flagged senders (unless DMARC/DKIM explicitly failed)
+  document.querySelectorAll('[data-trust-id]').forEach(btn => {
+    btn.addEventListener('click', function(){
+      const id = btn.getAttribute('data-trust-id');
+      btn.disabled = true;
+      fetch('/api/trust-sender/' + id, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken }
+      }).then(r => {
+        if (r.ok) {
+          window.location.href = '/msg/' + id + '?folder=inbox';
+        } else {
+          btn.disabled = false;
+        }
+      }).catch(() => { btn.disabled = false; });
     });
   });
 
@@ -5390,6 +5620,196 @@ mod tests {
         let (trash_rows, _) = db::list_messages(&db_path, "inbox", "is:trash", 1, 10).unwrap();
         assert_eq!(trash_rows.len(), 1);
         db::set_folder_override(&db_path, inbox_id, "restore").unwrap();
+
+        // Global spam exceptions: Trust sender button -> /api/trust-sender/:id -> banner removed -> /manage revoke restores Spam
+        assert!(blocked_body.contains("Trust sender"));
+        let trust_resp = handle_trust_sender(State(state.clone()), AxumPath(spam_id)).await;
+        assert_eq!(trust_resp.status(), StatusCode::OK);
+        assert_eq!(
+            db::list_spam_exceptions(&db_path).unwrap(),
+            vec!["support@phishing-sender.example".to_string()]
+        );
+
+        let cleared_body = String::from_utf8(
+            to_bytes(
+                handle_msg(
+                    State(state.clone()),
+                    AxumPath(spam_id),
+                    Query(MsgParams::default()),
+                )
+                .await
+                .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(!cleared_body.contains("Be careful with this message"));
+        assert_eq!(db::get_counts(&db_path).unwrap().inbox, 2);
+
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            "X-CSRF-Token",
+            HeaderValue::from_str(&state.csrf_token).unwrap(),
+        );
+        let bad_add = handle_add_spam_exception(
+            State(state.clone()),
+            form_headers.clone(),
+            Form(SpamExceptionForm {
+                pattern: "gmail.com".to_string(),
+                _csrf: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_add.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            bad_add
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/manage?err=bad_exception")
+        );
+
+        let revoke_resp = handle_delete_spam_exception(
+            State(state.clone()),
+            form_headers,
+            Form(SpamExceptionForm {
+                pattern: "support@phishing-sender.example".to_string(),
+                _csrf: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(revoke_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(db::get_counts(&db_path).unwrap().spam, 1);
+
+        let manage_body = String::from_utf8(
+            to_bytes(
+                handle_upload_page(State(state.clone()), Query(UploadParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(manage_body.contains("Trusted Senders"));
+        assert!(manage_body.contains("/manage/exceptions/add"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spam_attachments_blocked_until_external_content_allowed() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_web_att_block_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mbox_dir = dir.join("mbox");
+        let upload_dir = dir.join("uploads");
+        let db_path = dir.join("mail.db");
+        std::fs::create_dir_all(&mbox_dir).unwrap();
+        std::fs::create_dir_all(&upload_dir).unwrap();
+
+        let mbox_content = concat!(
+            "From MAILER-DAEMON Fri Dec 30 12:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "X-Spam-Flag: YES\r\n",
+            "From: Phish <bad@evil.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Invoice attached\r\n",
+            "Message-ID: <att-spam@evil.example>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B1\"\r\n",
+            "\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "See attached.\r\n",
+            "--B1\r\n",
+            "Content-Type: application/pdf; name=\"invoice.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n",
+            "\r\n",
+            "%PDF-1.4\n",
+            "--B1--\r\n"
+        );
+        std::fs::write(mbox_dir.join("spam_att.mbox"), mbox_content).unwrap();
+        db::rebuild_index(&db_path, &[mbox_dir.clone(), upload_dir.clone()]).unwrap();
+
+        let state = Arc::new(AppState {
+            mbox_path: mbox_dir,
+            upload_dir,
+            db_path: db_path.clone(),
+            indexing: AtomicBool::new(false),
+            basic_auth: None,
+            fetch_logos: false,
+            csrf_token: generate_csrf_token(),
+            logo_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let (spam_rows, _) = db::list_messages(&db_path, "spam", "", 1, 10).unwrap();
+        let spam_id = spam_rows[0].id;
+
+        // UI hides download link and endpoint returns 403 Forbidden while external content is blocked
+        let blocked_html = String::from_utf8(
+            to_bytes(
+                handle_msg(State(state.clone()), AxumPath(spam_id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(blocked_html.contains("att-blocked"));
+        assert!(!blocked_html.contains(&format!("/att/{}/0", spam_id)));
+
+        let att_blocked = handle_att(
+            State(state.clone()),
+            AxumPath((spam_id, 0)),
+            Query(MsgParams::default()),
+        )
+        .await;
+        assert_eq!(att_blocked.status(), StatusCode::FORBIDDEN);
+
+        // Once external content is explicitly allowed, UI exposes ?allow_external=1 link and download succeeds
+        let allowed_html = String::from_utf8(
+            to_bytes(
+                handle_msg(
+                    State(state.clone()),
+                    AxumPath(spam_id),
+                    Query(MsgParams {
+                        allow_external: Some(1),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(allowed_html.contains(&format!("/att/{}/0?allow_external=1", spam_id)));
+
+        let att_allowed = handle_att(
+            State(state.clone()),
+            AxumPath((spam_id, 0)),
+            Query(MsgParams {
+                allow_external: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(att_allowed.status(), StatusCode::OK);
+        let bytes = to_bytes(att_allowed.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"%PDF-1.4");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

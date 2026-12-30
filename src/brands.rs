@@ -13,20 +13,29 @@ const MAX_HTML_BYTES: usize = 131_072; // 128 KB head scan cap when discovering 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const USER_AGENT: &str = "MailVault-LogoProxy/1.0";
 
-/// Extract and validate the lowercase ASCII domain from an email header value like
+/// Extract the first email address token from a header value such as
 /// `"Stripe" <notifications@mail.stripe.com>`.
-pub fn extract_sender_domain(raw: &str) -> Option<String> {
+fn extract_raw_addr(raw: &str) -> Option<&str> {
     let first = raw.split(',').next()?.trim();
     if first.is_empty() {
         return None;
     }
-
     let addr = if let Some((_, after)) = first.rsplit_once('<') {
         after.split('>').next().unwrap_or("").trim()
     } else {
         first
     };
+    if addr.is_empty() {
+        None
+    } else {
+        Some(addr)
+    }
+}
 
+/// Extract and validate the lowercase ASCII domain from an email header value like
+/// `"Stripe" <notifications@mail.stripe.com>`.
+pub fn extract_sender_domain(raw: &str) -> Option<String> {
+    let addr = extract_raw_addr(raw)?;
     let (_, domain_raw) = addr.rsplit_once('@')?;
     let domain = domain_raw
         .trim()
@@ -38,6 +47,29 @@ pub fn extract_sender_domain(raw: &str) -> Option<String> {
     }
 
     Some(domain)
+}
+
+/// Extract and normalize a full lowercase email address (`local@domain.tld`) from a header
+/// value or form input, validating the domain via [`is_valid_public_hostname`].
+pub fn extract_sender_email(raw: &str) -> Option<String> {
+    let addr = extract_raw_addr(raw)?;
+    let (local_raw, domain_raw) = addr.rsplit_once('@')?;
+    let local = local_raw.trim().trim_matches('"').to_ascii_lowercase();
+    if local.is_empty()
+        || local.len() > 128
+        || !local.is_ascii()
+        || local.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'<' || b == b'>' || b == b'*')
+    {
+        return None;
+    }
+    let domain = domain_raw
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !is_valid_public_hostname(&domain) {
+        return None;
+    }
+    Some(format!("{local}@{domain}"))
 }
 
 /// Validate a lowercase ASCII DNS hostname (rejecting IPs, punycode `xn--`, and malformed labels).
@@ -159,6 +191,68 @@ pub fn normalize_custom_logo_domain(raw: &str) -> Option<String> {
         return None;
     }
     Some(root)
+}
+
+/// Normalize a global spam-exception rule entered by the user.
+///
+/// Accepts either:
+/// - An exact email address (e.g. `friend@gmail.com` or `Friend <friend@gmail.com>`), including personal webmail accounts.
+/// - A bare non-personal company domain (e.g. `company.example`), validated via [`normalize_custom_logo_domain`].
+pub fn normalize_spam_exception(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let no_mailto = trimmed
+        .strip_prefix("mailto:")
+        .or_else(|| trimmed.strip_prefix("MAILTO:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if no_mailto.is_empty() || no_mailto.contains('*') {
+        return None;
+    }
+    if no_mailto.contains('@') {
+        return extract_sender_email(no_mailto);
+    }
+    normalize_custom_logo_domain(no_mailto)
+}
+
+/// Return `true` when `spam_reason` records an explicit email authentication failure
+/// (`DMARC` fail/reject or `DKIM` fail) that must never be silenced by a global exception.
+pub fn spam_reason_indicates_auth_failure(spam_reason: &str) -> bool {
+    let lc = spam_reason.to_ascii_lowercase();
+    lc.contains("authentication failed")
+        || lc.contains("verification failed")
+        || lc.contains("dmarc=fail")
+        || lc.contains("dmarc=reject")
+        || lc.contains("dkim=fail")
+}
+
+/// Return `true` if `raw_sender` matches any user-configured global spam exception and `auth_failed` is false.
+///
+/// Exact email patterns match any valid email address; domain patterns match the sender domain
+/// or its registrable root domain when that domain is not a personal/relay email provider.
+pub fn sender_matches_exception(
+    raw_sender: &str,
+    auth_failed: bool,
+    exceptions: &HashSet<String>,
+) -> bool {
+    if auth_failed || exceptions.is_empty() {
+        return false;
+    }
+    if let Some(email) = extract_sender_email(raw_sender) {
+        if exceptions.contains(&email) {
+            return true;
+        }
+    }
+    let Some(domain) = extract_sender_domain(raw_sender) else {
+        return false;
+    };
+    if is_personal_or_relay_domain(&domain) {
+        return false;
+    }
+    if exceptions.contains(&domain) {
+        return true;
+    }
+    extract_registrable_domain(&domain)
+        .is_some_and(|root| !is_personal_or_relay_domain(&root) && exceptions.contains(&root))
 }
 
 /// Authority allowlist of major global companies, banks, brokers, tech platforms, and services.
@@ -1464,5 +1558,56 @@ mod tests {
         assert!(is_automated_sender("ne-pas-repondre@service-public.example"));
         assert!(!is_automated_sender("Alice Martin <alice.martin@gmail.com>"));
         assert!(!is_automated_sender("John Doe <john.doe@acme-corp.example>"));
+    }
+
+    #[test]
+    fn validates_and_matches_global_spam_exceptions() {
+        assert_eq!(
+            normalize_spam_exception("Friend <Friend.Name@GMAIL.com>").as_deref(),
+            Some("friend.name@gmail.com")
+        );
+        assert_eq!(
+            normalize_spam_exception("https://news.MyCompany.example/alerts").as_deref(),
+            Some("mycompany.example")
+        );
+        // Bare personal domains and wildcards must be rejected
+        assert_eq!(normalize_spam_exception("gmail.com"), None);
+        assert_eq!(normalize_spam_exception("*@gmail.com"), None);
+        assert_eq!(normalize_spam_exception("@mycompany.example"), None);
+
+        let exceptions: HashSet<String> = [
+            "friend@gmail.com".to_string(),
+            "mycompany.example".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(sender_matches_exception(
+            "Friend <friend@gmail.com>",
+            false,
+            &exceptions
+        ));
+        assert!(!sender_matches_exception(
+            "Stranger <other@gmail.com>",
+            false,
+            &exceptions
+        ));
+        assert!(sender_matches_exception(
+            "Alerts <alerts@news.mycompany.example>",
+            false,
+            &exceptions
+        ));
+        // Forged auth failures never get exempted
+        assert!(!sender_matches_exception(
+            "Alerts <alerts@news.mycompany.example>",
+            true,
+            &exceptions
+        ));
+        assert!(spam_reason_indicates_auth_failure(
+            "DMARC authentication failed (possible spoofing)"
+        ));
+        assert!(!spam_reason_indicates_auth_failure(
+            "Claims to be Acme from unrelated domain"
+        ));
     }
 }

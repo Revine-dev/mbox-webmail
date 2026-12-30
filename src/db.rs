@@ -1,7 +1,7 @@
 //! SQLite FTS5 indexing, Gmail-style query parsing, user flags, and logo cache storage.
 
 use crate::mbox::{
-    discover_mbox_files, parse_for_index_with_custom, read_raw_slice, scan_mbox_offsets,
+    discover_mbox_files, parse_for_index_with_rules, read_raw_slice, scan_mbox_offsets,
 };
 use chrono::NaiveDate;
 use rusqlite::types::Value as SqlValue;
@@ -171,6 +171,11 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS spam_exceptions (
+            pattern TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
             msg_uid TEXT NOT NULL,
@@ -292,6 +297,7 @@ pub fn rebuild_index(
 ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     init_schema(db_path)?;
     let custom_domains = list_custom_logo_domain_set(db_path).unwrap_or_default();
+    let spam_exceptions = list_spam_exception_set(db_path).unwrap_or_default();
     let files = collect_all_mbox_files(mbox_roots)?;
 
     let mut conn = Connection::open(db_path)?;
@@ -337,8 +343,14 @@ pub fn rebuild_index(
                         return Ok(());
                     }
                 };
-                let parsed =
-                    parse_for_index_with_custom(&raw, &path_str, offset, length, &custom_domains);
+                let parsed = parse_for_index_with_rules(
+                    &raw,
+                    &path_str,
+                    offset,
+                    length,
+                    &custom_domains,
+                    &spam_exceptions,
+                );
                 if parsed.folder == "inbox" {
                     inbox_count += 1;
                 } else {
@@ -1341,6 +1353,164 @@ pub fn remove_custom_logo_domain(db_path: &Path, domain: &str) -> rusqlite::Resu
     Ok(())
 }
 
+/// Return all user-configured global spam exceptions sorted alphabetically.
+pub fn list_spam_exceptions(db_path: &Path) -> rusqlite::Result<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT pattern FROM spam_exceptions ORDER BY pattern ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Return all user-configured global spam exceptions as a lookup set.
+pub fn list_spam_exception_set(db_path: &Path) -> rusqlite::Result<HashSet<String>> {
+    Ok(list_spam_exceptions(db_path)?.into_iter().collect())
+}
+
+/// Add a global spam-exception `pattern` (normalized exact email or company domain) and
+/// immediately move non-trashed/non-archived/non-auth-failed flagged messages from that sender to `inbox`.
+pub fn add_spam_exception(db_path: &Path, pattern: &str) -> rusqlite::Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT INTO spam_exceptions (pattern, created_at) VALUES (?1, ?2)
+         ON CONFLICT(pattern) DO UPDATE SET created_at = excluded.created_at",
+        params![pattern, now],
+    )?;
+
+    let mut pat_set = HashSet::new();
+    pat_set.insert(pattern.to_string());
+
+    let mut to_promote = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT m.msg_uid, m.sender, m.spam_reason, COALESCE(u.folder_override, m.folder)
+             FROM messages m
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE m.is_spam = 1 OR COALESCE(u.folder_override, m.folder) = 'spam'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (uid, sender, spam_reason, eff_folder) = row;
+            if matches!(eff_folder.as_str(), "trash" | "archive" | "sent") {
+                continue;
+            }
+            if crate::brands::spam_reason_indicates_auth_failure(&spam_reason) {
+                continue;
+            }
+            if crate::brands::sender_matches_exception(&sender, false, &pat_set) {
+                to_promote.push(uid);
+            }
+        }
+    }
+
+    let promoted = to_promote.len();
+    {
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO user_flags (msg_uid, is_starred, folder_override) VALUES (?1, 0, 'inbox')
+             ON CONFLICT(msg_uid) DO UPDATE SET folder_override = 'inbox'",
+        )?;
+        for uid in to_promote {
+            upsert.execute(params![uid])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(promoted)
+}
+
+/// Trust the sender of message `id` globally (unless the message failed DMARC/DKIM authentication),
+/// returning the added exception pattern on success.
+pub fn trust_sender_for_message(
+    db_path: &Path,
+    id: i64,
+) -> rusqlite::Result<Result<String, &'static str>> {
+    let conn = Connection::open(db_path)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT sender, spam_reason FROM messages WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    drop(conn);
+
+    let Some((sender, spam_reason)) = row else {
+        return Ok(Err("notfound"));
+    };
+    if crate::brands::spam_reason_indicates_auth_failure(&spam_reason) {
+        return Ok(Err("auth_failed"));
+    }
+    let Some(email) = crate::brands::extract_sender_email(&sender) else {
+        return Ok(Err("invalid_sender"));
+    };
+    add_spam_exception(db_path, &email)?;
+    Ok(Ok(email))
+}
+
+/// Remove `pattern` from `spam_exceptions` and restore `folder_override = NULL` on spam-flagged
+/// messages that were promoted by `pattern` (and are not covered by another exception).
+pub fn remove_spam_exception(db_path: &Path, pattern: &str) -> rusqlite::Result<()> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM spam_exceptions WHERE pattern = ?1", params![pattern])?;
+
+    let remaining: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT pattern FROM spam_exceptions")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        rows
+    };
+
+    let mut removed_set = HashSet::new();
+    removed_set.insert(pattern.to_string());
+
+    let mut to_clear = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT m.msg_uid, m.sender
+             FROM messages m
+             JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE m.is_spam = 1 AND u.folder_override = 'inbox'",
+        )?;
+        for row in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            let (uid, sender) = row;
+            if crate::brands::sender_matches_exception(&sender, false, &removed_set)
+                && !crate::brands::sender_matches_exception(&sender, false, &remaining)
+            {
+                to_clear.push(uid);
+            }
+        }
+    }
+
+    {
+        let mut clear =
+            tx.prepare_cached("UPDATE user_flags SET folder_override = NULL WHERE msg_uid = ?1")?;
+        for uid in to_clear {
+            clear.execute(params![uid])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,6 +1551,46 @@ mod tests {
         let (no_pdf, _) = list_messages(&db_path, "inbox", "-ext:pdf", 1, 10).unwrap();
         assert_eq!(no_pdf.len(), 1);
         assert_eq!(no_pdf[0].id, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spam_exceptions_add_remove_and_preserve_auth_failures() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_db_exc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.db");
+        init_schema(&db_path).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (id, msg_uid, folder, subject, thread_key, sender, recipients, date_str, ts, snippet, body_text, has_attachments, attachment_names, is_spam, auth_verified, spam_reason, source_file, mbox_offset, mbox_length)
+             VALUES
+             (1, 'u1', 'spam', 'Promo', 'promo', 'Alert <news@company.example>', 'user@example.com', 'Dec 30', 100, '', '', 0, '', 1, 0, 'X-Spam-Flag: YES', 'a.mbox', 0, 100),
+             (2, 'u2', 'spam', 'Spoof', 'spoof', 'Fake <news@company.example>', 'user@example.com', 'Dec 30', 200, '', '', 0, '', 1, 0, 'DMARC authentication failed (possible spoofing)', 'a.mbox', 100, 100),
+             (3, 'u3', 'inbox', 'Deleted spam', 'del', 'Old <old@company.example>', 'user@example.com', 'Dec 30', 300, '', '', 0, '', 1, 0, 'X-Spam-Flag: YES', 'a.mbox', 200, 100)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        set_folder_override(&db_path, 3, "trash").unwrap();
+
+        // Adding domain exception promotes u1 to inbox, leaves auth-failed u2 in spam, and leaves trashed u3 in trash
+        let promoted = add_spam_exception(&db_path, "company.example").unwrap();
+        assert_eq!(promoted, 1);
+        assert_eq!(get_message_location(&db_path, 1).unwrap().unwrap().folder, "inbox");
+        assert!(!get_message_location(&db_path, 1).unwrap().unwrap().is_spam);
+        assert_eq!(get_message_location(&db_path, 2).unwrap().unwrap().folder, "spam");
+        assert_eq!(get_message_location(&db_path, 3).unwrap().unwrap().folder, "trash");
+
+        // Removing exception restores u1 back to spam without affecting u2 or u3
+        remove_spam_exception(&db_path, "company.example").unwrap();
+        assert_eq!(get_message_location(&db_path, 1).unwrap().unwrap().folder, "spam");
+        assert!(get_message_location(&db_path, 1).unwrap().unwrap().is_spam);
+        assert_eq!(get_message_location(&db_path, 3).unwrap().unwrap().folder, "trash");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

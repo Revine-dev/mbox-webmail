@@ -1242,6 +1242,7 @@ fn analyze_phishing_heuristics(
 }
 
 /// Test shorthand for [`parse_for_index_with_custom`] with an empty custom-domain set.
+/// Test shorthand for [`parse_for_index_with_rules`] with empty custom-domain and spam-exception sets.
 #[cfg(test)]
 pub fn parse_for_index(
     raw: &[u8],
@@ -1250,17 +1251,38 @@ pub fn parse_for_index(
     mbox_length: u64,
 ) -> IndexedMessage {
     let empty = HashSet::new();
-    parse_for_index_with_custom(raw, source_file, mbox_offset, mbox_length, &empty)
+    parse_for_index_with_rules(raw, source_file, mbox_offset, mbox_length, &empty, &empty)
 }
 
-/// Parse a raw message slice into an `IndexedMessage` ready for SQLite FTS5 insertion,
-/// honoring user-authorized custom domains when evaluating authenticated brand rules.
+/// Test shorthand for [`parse_for_index_with_rules`] with an empty spam-exception set.
+#[cfg(test)]
 pub fn parse_for_index_with_custom(
     raw: &[u8],
     source_file: &str,
     mbox_offset: u64,
     mbox_length: u64,
     custom_domains: &HashSet<String>,
+) -> IndexedMessage {
+    let empty = HashSet::new();
+    parse_for_index_with_rules(
+        raw,
+        source_file,
+        mbox_offset,
+        mbox_length,
+        custom_domains,
+        &empty,
+    )
+}
+
+/// Parse a raw message slice into an `IndexedMessage` ready for SQLite FTS5 insertion,
+/// honoring user-authorized custom domains and global sender/domain spam exceptions.
+pub fn parse_for_index_with_rules(
+    raw: &[u8],
+    source_file: &str,
+    mbox_offset: u64,
+    mbox_length: u64,
+    custom_domains: &HashSet<String>,
+    spam_exceptions: &HashSet<String>,
 ) -> IndexedMessage {
     let sig = classify_headers_detailed(raw);
     let is_starred_header = sig.starred;
@@ -1345,7 +1367,10 @@ pub fn parse_for_index_with_custom(
                     .is_some_and(|root| custom_domains.contains(&root))
         });
 
-    if folder != "sent" {
+    let spam_exempt =
+        crate::brands::sender_matches_exception(&sender, sig.auth_failed, spam_exceptions);
+
+    if folder != "sent" && !spam_exempt {
         analyze_phishing_heuristics(
             &msg,
             &subject,
@@ -1362,8 +1387,12 @@ pub fn parse_for_index_with_custom(
         }
     }
 
-    // Only flag as spam/suspicious if score >= 6 or a strong header rule triggered
-    let (is_spam, spam_reason) = if folder != "sent" && (high_conf_spam || score >= 6) {
+    // Only flag as spam/suspicious if score >= 6 or a strong header rule triggered,
+    // unless the sender matches a global user exception without auth failures.
+    let (is_spam, spam_reason) = if folder != "sent" && spam_exempt {
+        folder = "inbox".to_string();
+        (false, String::new())
+    } else if folder != "sent" && (high_conf_spam || score >= 6) {
         (true, reasons.join(" • "))
     } else {
         (false, String::new())
@@ -1828,5 +1857,53 @@ mod tests {
         assert_eq!(folder, "spam");
         assert!(!starred);
         assert!(is_spam);
+    }
+
+    #[test]
+    fn spam_exceptions_exempt_non_forged_mail_but_never_dmarc_fail() {
+        let empty = HashSet::new();
+        let exceptions: HashSet<String> = ["friend@gmail.com".to_string()].into_iter().collect();
+
+        let noisy_raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "X-Spam-Flag: YES\r\n",
+            "From: Friend <friend@gmail.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Forwarded deal alert\r\n",
+            "Message-ID: <exc1@gmail.com>\r\n",
+            "\r\n",
+            "Check this out.\r\n"
+        );
+        let exempt_idx = parse_for_index_with_rules(
+            noisy_raw.as_bytes(),
+            "test.mbox",
+            0,
+            noisy_raw.len() as u64,
+            &empty,
+            &exceptions,
+        );
+        assert_eq!(exempt_idx.folder, "inbox");
+        assert!(!exempt_idx.is_spam);
+
+        let forged_raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example; dmarc=fail spf=fail\r\n",
+            "From: Friend <friend@gmail.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Urgent wire\r\n",
+            "Message-ID: <exc-forged@gmail.com>\r\n",
+            "\r\n",
+            "Wire money now.\r\n"
+        );
+        let forged_idx = parse_for_index_with_rules(
+            forged_raw.as_bytes(),
+            "test.mbox",
+            0,
+            forged_raw.len() as u64,
+            &empty,
+            &exceptions,
+        );
+        assert_eq!(forged_idx.folder, "spam");
+        assert!(forged_idx.is_spam);
     }
 }
