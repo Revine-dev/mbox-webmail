@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/Revine-dev/mbox-webmail/compare/mbox-webmail-v0.2.0...mbox-webmail-v0.3.0) (2026-12-30)
+
+
+### Features
+
+* add mail-list context menu and force-load sender icon popover ([d0b388a](https://github.com/Revine-dev/mbox-webmail/commit/d0b388aa0c0bc741cf99efe549de2c6df6310c4e))
+
 ## [0.2.0](https://github.com/Revine-dev/mbox-webmail/compare/mbox-webmail-v0.1.0...mbox-webmail-v0.2.0) (2026-12-30)
 
 
