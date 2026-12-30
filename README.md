@@ -22,11 +22,11 @@ Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundr
 | Feature | Details |
 | :--- | :--- |
 | **Gmail-Style Search** | Pill search bar in the top navbar with instant autocomplete (contacts, messages, recent searches), contextual quick-filter chips (`From`, `To`, `Subject`, `Has attachment`, `Date`, `Clear`), advanced search panel, and full operators (`from:`, `to:`, `subject:`, `after:`, `before:`, `has:attachment`, `filename:`, `ext:` / `filetype:`, `larger:` / `size:`, `smaller:`, `in:`, `is:starred`, `is:verified`, `is:unverified`, `is:archived`, `is:trash`, `is:spam`, `is:suspicious`, `-exclude` & negated operators like `-from:`, `-in:`, `-has:attachment`) |
-| **Phishing & Spam Protection** | Routes spam and spoofed emails (`X-Pm-Spamscore >= 10`, `X-Pm-Spam-Action: spam`, `X-Spam-Flag: YES`, `DMARC` reject / `SPF+DKIM` failures, Gmail `Spam` label, plus brand impersonation and homoglyph/confusable detection) directly out of **Inbox** into **Spam** (and excludes Spam from **All Mail**), with 1-click **Not spam / Move to Spam** overrides and in-message warning banners |
+| **Phishing & Spam Protection** | Routes spam and spoofed emails (`X-Pm-Spamscore >= 10`, `X-Pm-Spam-Action: spam`, `X-Spam-Flag: YES`, `DMARC` reject / `SPF+DKIM` failures, Gmail `Spam` label, plus brand impersonation and homoglyph/confusable detection) directly out of **Inbox** into **Spam** (and excludes Spam from **All Mail**), with 1-click **Not spam / Move to Spam**, **Trust sender** global exceptions (always preserving `DMARC`/`DKIM` failure guards), and in-message warning banners |
 | **Verified Brand Avatars** | Resolves official company logos over a caching SSRF-hardened HTTPS proxy (`/api/logo/:domain`) only when messages pass email authentication (`dmarc=pass` or aligned `dkim=pass`) and match an exact trusted domain allowlist; falls back to neutral gray icons for personal/unverified senders (or run `--offline-logos` / `OFFLINE_LOGOS=1` for zero external lookups) |
 | **Mobile-First Responsive UI** | Collapsible Proton-style mailbox navbar on desktop and matching slide-over drawer on mobile, compact message action bar (`Star`, `Move`, `View headers`, `Download .eml`, HTML/Plain switcher), and **Auto / Light / Dark** theme detection via `prefers-color-scheme` |
 | **Gmail-Like Productivity** | Multi-select checkboxes (`Shift+Click` range & Select All) with auto-adapting bulk action bar, persistent **Archive**, **Trash** (soft delete), and **Starred** mailboxes (preserved across `.mbox` reindexes), **conversation threads** linking related replies, **View headers** security inspector, and keyboard shortcuts (`/` search, `j`/`k` navigate, `Enter`/`o` open, `u`/`Esc` back, `s` star, `h` headers, `g i/s/e/t/x/a` switch folders, `?` help) |
-| **Manage `.mbox` Archives** | Browser drag-and-drop uploader (`POST /manage`) streaming straight to disk with live progress, import timestamps, custom archive display names (`/manage/rename`), manual reindex (`/reindex`), confirmation-modal removal (`/manage/delete`), and custom **Authorized Logo Domains** |
+| **Manage `.mbox` Archives** | Browser drag-and-drop uploader (`POST /manage`) streaming straight to disk with live progress, import timestamps, custom archive display names (`/manage/rename`), manual reindex (`/reindex`), confirmation-modal removal (`/manage/delete`), custom **Authorized Logo Domains**, and **Trusted Senders (Global Exceptions)** |
 | **Automatic Inbox & Sent** | Reads `X-Gmail-Labels` when present and falls back to delivery headers (`Delivered-To`, `Return-Path`, `X-Pm-Spamscore`, `Received`) — works with **multi-address / custom-domain Proton Mail exports** |
 | **Instant Full-Text Search** | Embedded SQLite **FTS5** searches subjects, senders, recipients, attachment filenames, and message bodies in milliseconds |
 | **Zero Attachment Duplication** | Streams `.mbox` in O(1) RAM during indexing and fetches full bodies/attachments on demand via `seek()` |
@@ -128,17 +128,19 @@ No manual address list required — works even if your account owns multiple ema
 - `GET /` — Mailbox list (`?folder=inbox|sent|archive|starred|spam|trash|all&q=...&page=1`)
 - `GET /msg/:id` — Message viewer (`?view=html|text&allow_external=1`) with thread history & security summary
 - `GET /headers/:id` — Raw RFC 5322 headers (`?format=json` for structured highlights + raw text)
-- `GET /att/:id/:idx` — Attachment download
+- `GET /att/:id/:idx` — Attachment download (returns `403` on flagged spam unless `?allow_external=1` is passed)
 - `GET /raw/:id` — Raw `.eml` download
 - `GET /manage` & `POST /manage` — Browser `.mbox` drag & drop uploader, archive manager, and custom logo domain manager (`GET /upload` redirects to `/manage`)
 - `POST /manage/rename` — Save custom archive display name
 - `POST /manage/delete` — Remove uploaded `.mbox` archive and purge its indexed rows
 - `POST /manage/logo-domains/add` & `POST /manage/logo-domains/delete` — Authorize or revoke private company domains for verified brand logo loading
+- `POST /manage/exceptions/add` & `POST /manage/exceptions/delete` — Add or remove global trusted sender/domain exceptions (automatically exempted unless `DMARC`/`DKIM` fails)
 - `POST /reindex` — Trigger background re-index
 - `GET /api/suggest?q=...` — Live autocomplete suggestions (contacts + messages)
 - `GET /api/logo/:domain` — SSRF-hardened, SQLite-cached raster logo proxy for exact built-in allowlisted or user-authorized custom domains (`403` otherwise; `404` on uncached domains when `--offline-logos` / `OFFLINE_LOGOS=1` is set)
 - `POST /api/star/:id` — Persistent star toggle
 - `POST /api/move/:id` — Move message between `inbox`, `archive`, `spam`, `trash`, or `restore` (persisted across reindexes)
+- `POST /api/trust-sender/:id` — Trust message sender globally and clear `"Be careful with this message"` warnings for matching messages (blocked when `DMARC`/`DKIM` explicitly failed)
 - `POST /api/batch` — Apply bulk action (`star`, `unstar`, `archive`, `inbox`, `spam`, `trash`, or `restore`) to selected message IDs
 - `GET /health` — Health JSON (`{"status":"ok","indexing":false,"inbox":...,"sent":...,"starred":...,"spam":...,"total":...}`)
 
@@ -148,7 +150,7 @@ No manual address list required — works even if your account owns multiple ema
 
 - **Read-only archive mount:** Your `.mbox` files are mounted `:ro` and never modified.
 - **Sandboxed HTML emails:** Rendered inside `<iframe sandbox="">` with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:;` — blocks JavaScript, forms, popups, and remote tracking pixels.
-- **Auto-disabled remote URLs on Spam:** For any flagged spam or suspicious email, remote `href`/`src`/`action` URLs in HTML are neutralized (unclickable, struck through with `[link blocked]`) and plain-text links are defanged (`hxxps://`) until you mark the message **Not spam**.
+- **Auto-disabled remote URLs & attachments on Spam:** For any flagged spam or suspicious email, remote `href`/`src`/`action` URLs in HTML are neutralized (unclickable, struck through with `[link blocked]`), plain-text links are defanged (`hxxps://`), and attachment downloads return `403` until you click **Load external content** or mark the message **Not spam**.
 - **CSRF & Same-Origin protection:** Generates a 256-bit random token per server instance and validates `Sec-Fetch-Site`, `Origin`/`Referer` vs `Host`, `X-CSRF-Token`, and form `_csrf` fields across all `POST` endpoints.
 - **Hardened logo proxy:** Never leaks client IP/cookies to external domains, enforces `auth_verified` (`dmarc=pass` or aligned `dkim=pass`) plus an exact domain allowlist (blocking punycode and lookalike TLDs), rejects non-public DNS resolutions, and validates raster image magic bytes (`nosniff`, `CSP: default-src 'none'`).
 - **Hardened container:** Runs as UID/GID `1000`, `read_only: true`, `no-new-privileges:true`, and `cap_drop: ALL`.
