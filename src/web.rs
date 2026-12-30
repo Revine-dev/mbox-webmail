@@ -194,6 +194,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/reindex", post(handle_reindex))
         .route("/api/suggest", get(handle_suggest))
         .route("/api/logo/:domain", get(handle_logo))
+        .route("/api/logo-force/:domain", post(handle_logo_force))
         .route("/api/star/:id", post(handle_toggle_star))
         .route("/api/move/:id", post(handle_move_folder))
         .route("/api/trust-sender/:id", post(handle_trust_sender))
@@ -1858,6 +1859,26 @@ async fn handle_msg(
         state.fetch_logos,
         &custom_domains,
     );
+    let force_logo_domain = if is_flagged_spam || !state.fetch_logos {
+        None
+    } else {
+        brands::extract_sender_domain(&rendered.sender)
+            .and_then(|d| brands::extract_registrable_domain(&d))
+            .filter(|d| brands::is_valid_public_hostname(d))
+    };
+    let avatar_html = match force_logo_domain {
+        Some(d) => format!(
+            r##"<span class="av-wrap">{avatar}<span class="av-pop" role="tooltip"><span class="av-pop-t">{d}</span><span class="av-pop-s">{note}</span><button type="button" class="btn sm av-pop-btn" data-force-logo="{d}">Load icon</button></span></span>"##,
+            avatar = avatar_html,
+            d = esc(&d),
+            note = if loc.folder != "sent" && loc.auth_verified {
+                "Fetch this sender's site icon and remember it for all mail."
+            } else {
+                "Sender not verified: icon is saved globally, but shown only on verified mail."
+            },
+        ),
+        None => avatar_html,
+    };
     let cc_row = if rendered.cc.is_empty() {
         String::new()
     } else {
@@ -2417,6 +2438,33 @@ async fn handle_logo(
             .await;
             StatusCode::NOT_FOUND.into_response()
         }
+    }
+}
+
+/// Desktop hover action: fetch a sender-domain icon on demand, ignoring the trust allowlist and
+/// cached misses. On success the domain is authorized globally (`custom_logo_domains`) and the icon
+/// cached, so verified mail from it shows the logo everywhere. SSRF/raster checks apply in `fetch_site_logo`.
+async fn handle_logo_force(
+    State(state): State<Arc<AppState>>,
+    AxumPath(domain_raw): AxumPath<String>,
+) -> Response {
+    let domain = domain_raw.trim().to_ascii_lowercase();
+    if !state.fetch_logos || !brands::is_valid_public_hostname(&domain) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some((mime, bytes)) = brands::fetch_site_logo(&domain, true).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let db_path = state.db_path.clone();
+    let d = domain.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        db::add_custom_logo_domain(&db_path, &d)?;
+        db::put_cached_logo(&db_path, &d, &mime, &bytes)
+    })
+    .await;
+    match saved {
+        Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -2981,6 +3029,33 @@ html[data-theme="light"] .bulk-btn.danger{color:#dc2626;border-color:rgba(220,38
 .row-chk:hover .chk-box{border-color:var(--accent)}
 .row.selected{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
 .row.selected .chk-box,.row-chk.checked .chk-box{background:var(--accent);border-color:var(--accent);color:#fff}
+.row.ctx-target{background:var(--surface-hover);box-shadow:inset 2px 0 0 var(--accent)}
+.ctx-menu[hidden],.ctx-head[hidden]{display:none !important}
+.ctx-menu{
+  position:fixed;top:0;left:0;z-index:90;min-width:196px;max-width:calc(100vw - 16px);
+  background:var(--surface-solid);border:1px solid var(--border-strong);border-radius:12px;
+  box-shadow:var(--pop-shadow);padding:5px;display:flex;flex-direction:column;gap:2px;
+}
+.ctx-head{
+  padding:5px 10px 6px;margin-bottom:2px;border-bottom:1px solid var(--border);
+  font-family:var(--mono);font-size:11px;font-weight:600;color:var(--text-3);white-space:nowrap;
+}
+.ctx-items{display:flex;flex-direction:column;gap:2px}
+.ctx-item{
+  display:flex;align-items:center;gap:9px;width:100%;min-height:36px;
+  border:0;background:transparent;color:var(--text);font-family:var(--sans);font-size:13px;font-weight:500;
+  padding:6px 10px;border-radius:8px;cursor:pointer;text-align:left;white-space:nowrap;
+  transition:background .12s ease,color .12s ease;
+}
+.ctx-item svg{width:14px;height:14px;flex-shrink:0}
+.ctx-item[data-batch-action="unstar"] svg{fill:#f59e0b;stroke:#f59e0b}
+.ctx-item:hover{background:var(--surface-hover)}
+.ctx-item:focus-visible{background:var(--accent-soft);outline:2px solid var(--accent);outline-offset:-2px}
+.ctx-item:disabled{opacity:.55;cursor:default}
+.ctx-item.danger{color:#fca5a5}
+.ctx-item.danger:hover,.ctx-item.danger:focus-visible{background:rgba(239,68,68,.14)}
+html[data-theme="light"] .ctx-item.danger{color:#dc2626}
+html[data-theme="light"] .ctx-item.danger:hover,html[data-theme="light"] .ctx-item.danger:focus-visible{background:rgba(220,38,38,.08)}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .topbar-title{display:flex;align-items:baseline;gap:10px}
 .topbar-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:8px;width:100%}
@@ -3062,6 +3137,20 @@ html[data-theme="light"] .bulk-btn.danger{color:#dc2626;border-color:rgba(220,38
   border-color:transparent !important;
   box-shadow:none !important;
 }
+.av-wrap{position:relative;display:inline-flex;flex-shrink:0}
+.av-pop{display:none}
+@media(hover:hover) and (min-width:900px){
+  .av-wrap:hover .av-pop,.av-wrap:focus-within .av-pop{
+    display:flex;flex-direction:column;gap:6px;position:absolute;top:calc(100% + 6px);left:0;z-index:50;
+    min-width:220px;padding:10px;border-radius:12px;background:var(--surface-solid);
+    border:1px solid var(--border-strong);box-shadow:var(--pop-shadow);
+  }
+  .av-wrap::after{content:"";position:absolute;left:0;right:0;top:100%;height:8px}
+  .avatar.has-logo + .av-pop{display:none !important}
+}
+.av-pop-t{font-family:var(--mono);font-size:12px;font-weight:600;color:var(--text)}
+.av-pop-s{font-size:12px;color:var(--text-3);line-height:1.4}
+.av-pop-btn[disabled]{opacity:.6}
 .avatar.has-logo svg{opacity:0}
 .avatar.has-logo .avatar-logo{opacity:1}
 .av-0,.av-1,.av-2,.av-3,.av-4,.av-5{
@@ -3294,7 +3383,7 @@ html[data-theme="light"] .alert-banner.warn{color:#92400e}
 .more-item.active-btn{background:var(--accent-soft)}
 .more-left{display:flex;align-items:center;gap:8px}
 
-.msg-card{margin-bottom:14px}
+.msg-card{margin-bottom:14px;overflow:visible;z-index:20}
 .msg-head{padding:16px}
 .msg-title-row{display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin-bottom:14px}
 .msg-title-top{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%}
@@ -4047,14 +4136,59 @@ const JS: &str = r##"
   const bulkSelAllBtn = document.getElementById('bulk-sel-all');
   const bulkClearBtn = document.getElementById('bulk-clear');
   const msgRowEls = Array.from(document.querySelectorAll('.row[data-msg-id]'));
+  const ctxMenuEl = document.getElementById('row-ctx-menu');
+  const ctxHeadEl = document.getElementById('row-ctx-head');
+  const ctxItemsEl = document.getElementById('row-ctx-items');
   const selectedIds = new Set();
   let lastSelIdx = null;
+  let lastCtxFocusEl = null;
 
-  function runBatchAction(action){
-    const ids = Array.from(selectedIds).map(x => parseInt(x, 10)).filter(n => !isNaN(n));
+  const BATCH_ACTION_ICONS = {
+    star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+    archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>',
+    inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>',
+    restore: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>',
+    spam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+  };
+  BATCH_ACTION_ICONS.unstar = BATCH_ACTION_ICONS.star;
+
+  function getBatchActionSpecs(activeFolder, targetRows){
+    const allStarred = targetRows.every(r => r.getAttribute('data-starred') === '1');
+    const folders = targetRows.map(r => r.getAttribute('data-msg-folder') || 'inbox');
+    const allTrash = activeFolder === 'trash' || folders.every(f => f === 'trash');
+    const allSpam = activeFolder === 'spam' || folders.every(f => f === 'spam');
+    const allArchive = activeFolder === 'archive' || folders.every(f => f === 'archive');
+
+    const specs = [];
+    specs.push({ action: allStarred ? 'unstar' : 'star', label: allStarred ? 'Unstar' : 'Star', danger: false });
+
+    if (allTrash) {
+      specs.push({ action: 'restore', label: 'Restore', danger: false });
+    } else if (allSpam) {
+      specs.push({ action: 'inbox', label: 'Not spam', danger: false });
+    } else if (allArchive) {
+      specs.push({ action: 'inbox', label: 'Move to Inbox', danger: false });
+    } else {
+      specs.push({ action: 'archive', label: 'Archive', danger: false });
+    }
+
+    if (!allSpam) {
+      specs.push({ action: 'spam', label: 'Spam', danger: false });
+    }
+    if (!allTrash) {
+      specs.push({ action: 'trash', label: 'Delete', danger: true });
+    }
+    return specs;
+  }
+
+  function runBatchAction(action, overrideIds, triggerContainer){
+    const rawIds = overrideIds ? Array.from(overrideIds) : Array.from(selectedIds);
+    const ids = rawIds.map(x => parseInt(x, 10)).filter(n => !isNaN(n));
     if (!ids.length) return;
-    if (bulkActionsEl) {
-      bulkActionsEl.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    const btnWrap = triggerContainer || bulkActionsEl;
+    if (btnWrap) {
+      btnWrap.querySelectorAll('button').forEach(b => { b.disabled = true; });
     }
     fetch('/api/batch', {
       method: 'POST',
@@ -4062,13 +4196,128 @@ const JS: &str = r##"
       body: JSON.stringify({ ids: ids, action: action })
     }).then(r => {
       if (r.ok) window.location.reload();
-      else if (bulkActionsEl) bulkActionsEl.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      else if (btnWrap) btnWrap.querySelectorAll('button').forEach(b => { b.disabled = false; });
     }).catch(() => {
-      if (bulkActionsEl) bulkActionsEl.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      if (btnWrap) btnWrap.querySelectorAll('button').forEach(b => { b.disabled = false; });
+    });
+  }
+
+  function renderBatchButtons(container, specs, baseCls, roleAttr, targetIds){
+    container.innerHTML = '';
+    specs.forEach(spec => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      if (roleAttr) b.setAttribute('role', roleAttr);
+      b.className = spec.danger ? (baseCls + ' danger') : baseCls;
+      b.innerHTML = (BATCH_ACTION_ICONS[spec.action] || '') + '<span>' + escHtml(spec.label) + '</span>';
+      b.setAttribute('data-batch-action', spec.action);
+      b.addEventListener('click', () => runBatchAction(spec.action, targetIds, container));
+      container.appendChild(b);
+    });
+  }
+
+  function closeRowContextMenu(restoreFocus){
+    if (!ctxMenuEl) return;
+    ctxMenuEl.hidden = true;
+    if (ctxItemsEl) ctxItemsEl.innerHTML = '';
+    if (ctxHeadEl) {
+      ctxHeadEl.hidden = true;
+      ctxHeadEl.textContent = '';
+    }
+    msgRowEls.forEach(r => r.classList.remove('ctx-target'));
+    const prevFocus = lastCtxFocusEl;
+    lastCtxFocusEl = null;
+    if (restoreFocus && prevFocus && prevFocus.focus && prevFocus.isConnected !== false && !ctxMenuEl.contains(prevFocus)) {
+      prevFocus.focus();
+    }
+  }
+
+  function openRowContextMenu(row, clientX, clientY){
+    if (!ctxMenuEl || !ctxItemsEl || !listHeadEl || !row) return;
+    const rowId = row.getAttribute('data-msg-id');
+    if (!rowId) return;
+    const prevActive = (document.activeElement && !ctxMenuEl.contains(document.activeElement))
+      ? document.activeElement
+      : lastCtxFocusEl;
+    closeRowContextMenu(false);
+    lastCtxFocusEl = prevActive;
+
+    const activeFolder = listHeadEl.getAttribute('data-active-folder') || 'inbox';
+    const useSelected = selectedIds.has(rowId) && selectedIds.size > 0;
+    const targetRows = useSelected
+      ? msgRowEls.filter(r => selectedIds.has(r.getAttribute('data-msg-id')))
+      : [row];
+    if (!targetRows.length) return;
+
+    if (!useSelected) row.classList.add('ctx-target');
+    if (ctxHeadEl) {
+      if (useSelected) {
+        ctxHeadEl.textContent = targetRows.length + ' selected';
+        ctxHeadEl.hidden = false;
+      } else {
+        ctxHeadEl.hidden = true;
+        ctxHeadEl.textContent = '';
+      }
+    }
+
+    const targetIds = targetRows.map(r => r.getAttribute('data-msg-id'));
+    renderBatchButtons(ctxItemsEl, getBatchActionSpecs(activeFolder, targetRows), 'ctx-item', 'menuitem', targetIds);
+
+    ctxMenuEl.style.left = '0px';
+    ctxMenuEl.style.top = '0px';
+    ctxMenuEl.hidden = false;
+
+    const rect = ctxMenuEl.getBoundingClientRect();
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+    const x = Math.max(pad, Math.min(clientX, maxX));
+    const y = Math.max(pad, Math.min(clientY, maxY));
+    ctxMenuEl.style.left = x + 'px';
+    ctxMenuEl.style.top = y + 'px';
+
+    const firstItem = ctxItemsEl.querySelector('.ctx-item:not(:disabled)');
+    if (firstItem && firstItem.focus) firstItem.focus();
+    else if (ctxMenuEl.focus) ctxMenuEl.focus();
+  }
+
+  if (ctxMenuEl) {
+    document.addEventListener('contextmenu', function(e){
+      const row = e.target && e.target.closest ? e.target.closest('.row[data-msg-id]') : null;
+      if (!row) {
+        closeRowContextMenu(false);
+        return;
+      }
+      e.preventDefault();
+      openRowContextMenu(row, e.clientX, e.clientY);
+    });
+    document.addEventListener('click', function(e){
+      if (!e.target || !e.target.closest || !e.target.closest('#row-ctx-menu')) {
+        closeRowContextMenu(false);
+      }
+    }, true);
+    document.addEventListener('pointerdown', function(e){
+      if (!e.target || !e.target.closest || !e.target.closest('#row-ctx-menu')) {
+        if (e.button === 0) closeRowContextMenu(false);
+      }
+    }, true);
+    window.addEventListener('scroll', () => closeRowContextMenu(false), true);
+    window.addEventListener('resize', () => closeRowContextMenu(false));
+    ctxMenuEl.addEventListener('keydown', function(e){
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const items = Array.from(ctxMenuEl.querySelectorAll('.ctx-item:not(:disabled)'));
+      if (!items.length) return;
+      e.preventDefault();
+      const curIdx = items.indexOf(document.activeElement);
+      const nextIdx = e.key === 'ArrowDown'
+        ? (curIdx + 1) % items.length
+        : (curIdx <= 0 ? items.length - 1 : curIdx - 1);
+      items[nextIdx].focus();
     });
   }
 
   function syncSelectionUI(){
+    closeRowContextMenu(false);
     if (!listHeadEl || !bulkBarEl) return;
     const activeFolder = listHeadEl.getAttribute('data-active-folder') || 'inbox';
     const selectedRows = [];
@@ -4098,52 +4347,7 @@ const JS: &str = r##"
 
     if (!bulkActionsEl || cnt === 0) return;
 
-    const allStarred = selectedRows.every(r => r.getAttribute('data-starred') === '1');
-    const folders = selectedRows.map(r => r.getAttribute('data-msg-folder') || 'inbox');
-    const allTrash = activeFolder === 'trash' || folders.every(f => f === 'trash');
-    const allSpam = activeFolder === 'spam' || folders.every(f => f === 'spam');
-    const allArchive = activeFolder === 'archive' || folders.every(f => f === 'archive');
-
-    const BULK_ICONS = {
-      star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
-      archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>',
-      inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>',
-      restore: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>',
-      spam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
-      trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
-    };
-    BULK_ICONS.unstar = BULK_ICONS.star;
-
-    const btns = [];
-    btns.push({ action: allStarred ? 'unstar' : 'star', label: allStarred ? 'Unstar' : 'Star', cls: 'bulk-btn' });
-
-    if (allTrash) {
-      btns.push({ action: 'restore', label: 'Restore', cls: 'bulk-btn' });
-    } else if (allSpam) {
-      btns.push({ action: 'inbox', label: 'Not spam', cls: 'bulk-btn' });
-    } else if (allArchive) {
-      btns.push({ action: 'inbox', label: 'Move to Inbox', cls: 'bulk-btn' });
-    } else {
-      btns.push({ action: 'archive', label: 'Archive', cls: 'bulk-btn' });
-    }
-
-    if (!allSpam) {
-      btns.push({ action: 'spam', label: 'Spam', cls: 'bulk-btn' });
-    }
-    if (!allTrash) {
-      btns.push({ action: 'trash', label: 'Delete', cls: 'bulk-btn danger' });
-    }
-
-    bulkActionsEl.innerHTML = '';
-    btns.forEach(spec => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = spec.cls;
-      b.innerHTML = (BULK_ICONS[spec.action] || '') + '<span>' + escHtml(spec.label) + '</span>';
-      b.setAttribute('data-batch-action', spec.action);
-      b.addEventListener('click', () => runBatchAction(spec.action));
-      bulkActionsEl.appendChild(b);
-    });
+    renderBatchButtons(bulkActionsEl, getBatchActionSpecs(activeFolder, selectedRows), 'bulk-btn', null, null);
   }
 
   function clearSelection(){
@@ -4223,6 +4427,30 @@ const JS: &str = r##"
           btn.disabled = false;
         }
       }).catch(() => { btn.disabled = false; });
+    });
+  });
+
+  // Desktop hover popover: force-load the sender's site icon (view-only, not persisted)
+  document.querySelectorAll('[data-force-logo]').forEach(btn => {
+    btn.addEventListener('click', function(){
+      const dom = btn.getAttribute('data-force-logo');
+      const av = btn.closest('.av-wrap') && btn.closest('.av-wrap').querySelector('.avatar');
+      if (!av || !dom) return;
+      btn.disabled = true;
+      btn.textContent = 'Loading…';
+      const img = document.createElement('img');
+      img.className = 'avatar-logo';
+      img.alt = '';
+      img.onload = function(){ av.classList.add('has-logo'); };
+      img.onerror = function(){ img.remove(); btn.disabled = false; btn.textContent = 'No icon found — retry'; };
+      fetch('/api/logo-force/' + encodeURIComponent(dom), {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken }
+      }).then(r => {
+        if (!r.ok) throw new Error('fail');
+        img.src = '/api/logo/' + encodeURIComponent(dom) + '?t=' + Date.now();
+        av.appendChild(img);
+      }).catch(() => { btn.disabled = false; btn.textContent = 'No icon found — retry'; });
     });
   });
 
@@ -4349,6 +4577,7 @@ const JS: &str = r##"
       if (rmModal && !rmModal.hidden) { rmModal.hidden = true; return; }
       if (scModal && !scModal.hidden) { scModal.hidden = true; return; }
       if (advPanel && !advPanel.hidden) { closePopovers(); return; }
+      if (ctxMenuEl && !ctxMenuEl.hidden) { closeRowContextMenu(true); return; }
       if (selectedIds.size > 0) { clearSelection(); return; }
       if (!typing) {
         const back = document.getElementById('back-link');
@@ -4691,6 +4920,10 @@ fn page_shell(
 <main>
   {content}
 </main>
+</div>
+<div id="row-ctx-menu" class="ctx-menu" role="menu" aria-label="Message actions" tabindex="-1" hidden>
+  <div id="row-ctx-head" class="ctx-head" hidden></div>
+  <div id="row-ctx-items" class="ctx-items"></div>
 </div>
 <div id="sc-modal" class="modal-bg" hidden>
   <div class="modal">
@@ -5810,6 +6043,250 @@ mod tests {
         assert_eq!(att_allowed.status(), StatusCode::OK);
         let bytes = to_bytes(att_allowed.into_body(), usize::MAX).await.unwrap();
         assert_eq!(bytes.as_ref(), b"%PDF-1.4");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_renders_context_menu_container_and_styles() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_web_ctx_menu_html_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mbox_dir = dir.join("mbox");
+        let upload_dir = dir.join("uploads");
+        let db_path = dir.join("mail.db");
+        std::fs::create_dir_all(&mbox_dir).unwrap();
+        std::fs::create_dir_all(&upload_dir).unwrap();
+
+        let mbox_content = concat!(
+            "From MAILER-DAEMON Fri Dec 30 12:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Alice <alice@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Context menu check\r\n",
+            "Message-ID: <ctx1@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 12:00:00 +0100\r\n",
+            "\r\n",
+            "Body\r\n"
+        );
+        std::fs::write(mbox_dir.join("inbox.mbox"), mbox_content).unwrap();
+        db::rebuild_index(&db_path, &[mbox_dir.clone(), upload_dir.clone()]).unwrap();
+
+        let state = Arc::new(AppState {
+            mbox_path: mbox_dir,
+            upload_dir,
+            db_path: db_path.clone(),
+            indexing: AtomicBool::new(false),
+            basic_auth: None,
+            fetch_logos: false,
+            csrf_token: generate_csrf_token(),
+            logo_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let inbox_resp = handle_list(
+            State(state.clone()),
+            Query(ListParams {
+                folder: Some("inbox".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(inbox_resp.status(), StatusCode::OK);
+        let inbox_html = String::from_utf8(
+            to_bytes(inbox_resp.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(inbox_html.contains("id=\"row-ctx-menu\""));
+        assert!(inbox_html.contains("role=\"menu\""));
+        assert!(inbox_html.contains("tabindex=\"-1\""));
+        assert!(inbox_html.contains("id=\"row-ctx-head\""));
+        assert!(inbox_html.contains("id=\"row-ctx-items\""));
+        let main_end = inbox_html.find("</main>").unwrap();
+        let ctx_pos = inbox_html.find("id=\"row-ctx-menu\"").unwrap();
+        assert!(ctx_pos > main_end, "#row-ctx-menu must mount outside <main>");
+        assert!(CSS.contains(".ctx-menu"));
+        assert!(CSS.contains(".ctx-item"));
+        assert!(CSS.contains(".ctx-item:focus-visible{"));
+        assert!(!CSS.contains(".ctx-item:hover,.ctx-item:focus-visible{background:var(--surface-hover);outline:none}"));
+        assert!(CSS.contains(".row.ctx-target"));
+
+        let archive_resp = handle_list(
+            State(state.clone()),
+            Query(ListParams {
+                folder: Some("archive".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(archive_resp.status(), StatusCode::OK);
+        let archive_html = String::from_utf8(
+            to_bytes(archive_resp.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(!archive_html.contains("class=\"row\" data-msg-id="));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn force_load_icon_popover_and_endpoint() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_web_force_logo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mbox_dir = dir.join("mbox");
+        let upload_dir = dir.join("uploads");
+        let db_path = dir.join("mail.db");
+        std::fs::create_dir_all(&mbox_dir).unwrap();
+        std::fs::create_dir_all(&upload_dir).unwrap();
+        let mbox_content = concat!(
+            "From MAILER-DAEMON Fri Dec 30 10:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Shop <news@unknown-shop.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Hello\r\n",
+            "Message-ID: <fl1@unknown-shop.example>\r\n",
+            "Date: Wed, 30 Dec 2026 10:00:00 +0100\r\n",
+            "\r\n",
+            "Body\r\n"
+        );
+        std::fs::write(mbox_dir.join("f.mbox"), mbox_content).unwrap();
+        db::rebuild_index(&db_path, &[mbox_dir.clone(), upload_dir.clone()]).unwrap();
+        let mk = |fetch: bool| {
+            Arc::new(AppState {
+                mbox_path: mbox_dir.clone(),
+                upload_dir: upload_dir.clone(),
+                db_path: db_path.clone(),
+                indexing: AtomicBool::new(false),
+                basic_auth: None,
+                fetch_logos: fetch,
+                csrf_token: generate_csrf_token(),
+                logo_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            })
+        };
+        let (rows, _) = db::list_messages(&db_path, "all", "", 1, 10).unwrap();
+        let id = rows[0].id;
+
+        let html = String::from_utf8(
+            to_bytes(
+                handle_msg(State(mk(true)), AxumPath(id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("data-force-logo=\"unknown-shop.example\""));
+        assert!(html.contains("class=\"av-pop\""));
+
+        let off = String::from_utf8(
+            to_bytes(
+                handle_msg(State(mk(false)), AxumPath(id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(!off.contains("class=\"av-pop\""));
+
+        let bad = handle_logo_force(State(mk(true)), AxumPath("127.0.0.1".to_string())).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let disabled =
+            handle_logo_force(State(mk(false)), AxumPath("unknown-shop.example".to_string())).await;
+        assert_eq!(disabled.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn context_menu_shares_batch_builder_and_handles_selection() {
+        assert!(JS.contains("function getBatchActionSpecs("));
+        assert!(JS.contains("function openRowContextMenu("));
+        assert!(JS.contains("function closeRowContextMenu("));
+        assert!(JS.contains("addEventListener('contextmenu'"));
+        assert!(JS.contains("restoreFocus"));
+        assert!(JS.contains("}, true);"));
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_web_ctx_batch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mbox_dir = dir.join("mbox");
+        let upload_dir = dir.join("uploads");
+        let db_path = dir.join("mail.db");
+        std::fs::create_dir_all(&mbox_dir).unwrap();
+        std::fs::create_dir_all(&upload_dir).unwrap();
+
+        let mbox_content = concat!(
+            "From MAILER-DAEMON Fri Dec 30 10:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Alice <alice@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: First\r\n",
+            "Message-ID: <ctx-b1@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 10:00:00 +0100\r\n",
+            "\r\n",
+            "One\r\n",
+            "\r\n",
+            "From MAILER-DAEMON Fri Dec 30 11:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Bob <bob@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Second\r\n",
+            "Message-ID: <ctx-b2@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 11:00:00 +0100\r\n",
+            "\r\n",
+            "Two\r\n"
+        );
+        std::fs::write(mbox_dir.join("ctx.mbox"), mbox_content).unwrap();
+        db::rebuild_index(&db_path, &[mbox_dir.clone(), upload_dir.clone()]).unwrap();
+
+        let state = Arc::new(AppState {
+            mbox_path: mbox_dir,
+            upload_dir,
+            db_path: db_path.clone(),
+            indexing: AtomicBool::new(false),
+            basic_auth: None,
+            fetch_logos: false,
+            csrf_token: generate_csrf_token(),
+            logo_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let (rows, _) = db::list_messages(&db_path, "inbox", "", 1, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let id1 = rows[0].id;
+        let id2 = rows[1].id;
+
+        // Single-row action (e.g. right-click on an unselected row)
+        let star_resp = handle_batch(
+            State(state.clone()),
+            Json(BatchBody {
+                ids: vec![id1],
+                action: "star".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(star_resp.status(), StatusCode::OK);
+        assert_eq!(db::get_counts(&db_path).unwrap().starred, 1);
+
+        // Multi-row action (e.g. right-click on a selected row)
+        let arch_resp = handle_batch(
+            State(state.clone()),
+            Json(BatchBody {
+                ids: vec![id1, id2],
+                action: "archive".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(arch_resp.status(), StatusCode::OK);
+        let counts = db::get_counts(&db_path).unwrap();
+        assert_eq!(counts.inbox, 0);
+        assert_eq!(counts.archive, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

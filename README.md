@@ -13,6 +13,20 @@ Built for fast, private, self-hosted email archives on desktop and mobile across
 
 ---
 
+## Preview
+
+*Rendered with synthetic sample `.mbox` data.*
+
+### Mailbox & Search
+
+![MailVault Inbox Preview](docs/preview-inbox.png)
+
+### Thread & Sandboxed Message View
+
+![MailVault Message & Thread Preview](docs/preview-message.png)
+
+---
+
 ## Why MailVault?
 
 Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundreds of megabytes of RAM. **MailVault** is a single static Rust binary that indexes your `.mbox` archive once into SQLite FTS5 and reads full email bodies, headers, and attachments straight from disk by byte offset — keeping idle CPU at **~0%** and memory around **15–30 MB**.
@@ -23,9 +37,9 @@ Most self-hosted email viewers require an IMAP server, PHP, PostgreSQL, or hundr
 | :--- | :--- |
 | **Gmail-Style Search** | Pill search bar in the top navbar with instant autocomplete (contacts, messages, recent searches), contextual quick-filter chips (`From`, `To`, `Subject`, `Has attachment`, `Date`, `Clear`), advanced search panel, and full operators (`from:`, `to:`, `subject:`, `after:`, `before:`, `has:attachment`, `filename:`, `ext:` / `filetype:`, `larger:` / `size:`, `smaller:`, `in:`, `is:starred`, `is:verified`, `is:unverified`, `is:archived`, `is:trash`, `is:spam`, `is:suspicious`, `-exclude` & negated operators like `-from:`, `-in:`, `-has:attachment`) |
 | **Phishing & Spam Protection** | Routes spam and spoofed emails (`X-Pm-Spamscore >= 10`, `X-Pm-Spam-Action: spam`, `X-Spam-Flag: YES`, `DMARC` reject / `SPF+DKIM` failures, Gmail `Spam` label, plus brand impersonation and homoglyph/confusable detection) directly out of **Inbox** into **Spam** (and excludes Spam from **All Mail**), with 1-click **Not spam / Move to Spam**, **Trust sender** global exceptions (always preserving `DMARC`/`DKIM` failure guards), and in-message warning banners |
-| **Verified Brand Avatars** | Resolves official company logos over a caching SSRF-hardened HTTPS proxy (`/api/logo/:domain`) only when messages pass email authentication (`dmarc=pass` or aligned `dkim=pass`) and match an exact trusted domain allowlist; falls back to neutral gray icons for personal/unverified senders (or run `--offline-logos` / `OFFLINE_LOGOS=1` for zero external lookups) |
+| **Verified Brand Avatars** | Resolves official company logos over a caching SSRF-hardened HTTPS proxy (`/api/logo/:domain`) only when messages pass email authentication (`dmarc=pass` or aligned `dkim=pass`) and match an exact trusted domain allowlist; falls back to neutral gray icons for personal/unverified senders (or run `--offline-logos` / `OFFLINE_LOGOS=1` for zero external lookups); on desktop, hovering the avatar in the message view offers a **Load icon** popover that force-fetches the sender domain's icon and authorizes it globally |
 | **Mobile-First Responsive UI** | Collapsible Proton-style mailbox navbar on desktop and matching slide-over drawer on mobile, compact message action bar (`Star`, `Move`, `View headers`, `Download .eml`, HTML/Plain switcher), and **Auto / Light / Dark** theme detection via `prefers-color-scheme` |
-| **Gmail-Like Productivity** | Multi-select checkboxes (`Shift+Click` range & Select All) with auto-adapting bulk action bar, persistent **Archive**, **Trash** (soft delete), and **Starred** mailboxes (preserved across `.mbox` reindexes), **conversation threads** linking related replies, **View headers** security inspector, and keyboard shortcuts (`/` search, `j`/`k` navigate, `Enter`/`o` open, `u`/`Esc` back, `s` star, `h` headers, `g i/s/e/t/x/a` switch folders, `?` help) |
+| **Gmail-Like Productivity** | Multi-select checkboxes (`Shift+Click` range & Select All) with auto-adapting bulk action bar, **right-click context menu** on mail rows (same actions as the bulk bar; acts on the selection or just the clicked row), persistent **Archive**, **Trash** (soft delete), and **Starred** mailboxes (preserved across `.mbox` reindexes), **conversation threads** linking related replies, **View headers** security inspector, and keyboard shortcuts (`/` search, `j`/`k` navigate, `Enter`/`o` open, `u`/`Esc` back, `s` star, `h` headers, `g i/s/e/t/x/a` switch folders, `?` help) |
 | **Manage `.mbox` Archives** | Browser drag-and-drop uploader (`POST /manage`) streaming straight to disk with live progress, import timestamps, custom archive display names (`/manage/rename`), manual reindex (`/reindex`), confirmation-modal removal (`/manage/delete`), custom **Authorized Logo Domains**, and **Trusted Senders (Global Exceptions)** |
 | **Automatic Inbox & Sent** | Reads `X-Gmail-Labels` when present and falls back to delivery headers (`Delivered-To`, `Return-Path`, `X-Pm-Spamscore`, `Received`) — works with **multi-address / custom-domain Proton Mail exports** |
 | **Instant Full-Text Search** | Embedded SQLite **FTS5** searches subjects, senders, recipients, attachment filenames, and message bodies in milliseconds |
@@ -138,6 +152,7 @@ No manual address list required — works even if your account owns multiple ema
 - `POST /reindex` — Trigger background re-index
 - `GET /api/suggest?q=...` — Live autocomplete suggestions (contacts + messages)
 - `GET /api/logo/:domain` — SSRF-hardened, SQLite-cached raster logo proxy for exact built-in allowlisted or user-authorized custom domains (`403` otherwise; `404` on uncached domains when `--offline-logos` / `OFFLINE_LOGOS=1` is set)
+- `POST /api/logo-force/:domain` — Force-fetch a sender domain's icon (ignores allowlist and cached misses), then authorize the domain globally and cache the icon (`400` when offline/invalid, `404` when no icon found)
 - `POST /api/star/:id` — Persistent star toggle
 - `POST /api/move/:id` — Move message between `inbox`, `archive`, `spam`, `trash`, or `restore` (persisted across reindexes)
 - `POST /api/trust-sender/:id` — Trust message sender globally and clear `"Be careful with this message"` warnings for matching messages (blocked when `DMARC`/`DKIM` explicitly failed)
