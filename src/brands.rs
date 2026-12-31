@@ -124,40 +124,48 @@ pub fn logo_lookup_domain(raw_addr: &str, is_spam: bool, auth_verified: bool) ->
     logo_lookup_domain_with_custom(raw_addr, is_spam, auth_verified, &empty)
 }
 
+/// Resolve the canonical website domain for a sender address, returning `None` for invalid
+/// hostnames and personal/relay webmail providers.
+pub fn resolve_logo_root_domain(raw_addr: &str) -> Option<String> {
+    let domain = extract_sender_domain(raw_addr)?;
+
+    if let Some(mapped) = canonical_logo_domain(&domain) {
+        return Some(mapped.to_string());
+    }
+    if domain.ends_with(".facebookmail.com") {
+        return Some("facebook.com".to_string());
+    }
+    if is_personal_or_relay_domain(&domain) {
+        return None;
+    }
+    let r = extract_registrable_domain(&domain)?;
+    if is_personal_or_relay_domain(&r) {
+        return None;
+    }
+    Some(canonical_logo_domain(&r).map(str::to_string).unwrap_or(r))
+}
+
 /// Resolve the target website domain to look up a sender's real logo safely.
 ///
 /// Security invariants:
-/// - Requires `auth_verified` (`dmarc=pass` or aligned `dkim=pass`) so spoofed `From:` headers never get logos.
 /// - Always returns `None` when `is_spam` is true.
-/// - Never matches on display name.
-/// - Skips personal webmail domains and restricts lookups to the trusted built-in or user-authorized allowlist.
+/// - Built-in allowlisted domains require `auth_verified` (`dmarc=pass` or aligned `dkim=pass`) so spoofed `From:` headers never get logos automatically.
+/// - Domains explicitly authorized by the user in `custom_domains` (via `/manage` or "Load icon") also resolve on non-spam unverified mail.
+/// - Never matches on display name and always skips personal/relay webmail domains.
 pub fn logo_lookup_domain_with_custom(
     raw_addr: &str,
     is_spam: bool,
     auth_verified: bool,
     custom_domains: &HashSet<String>,
 ) -> Option<String> {
-    if is_spam || !auth_verified {
+    if is_spam {
         return None;
     }
-    let domain = extract_sender_domain(raw_addr)?;
+    let root = resolve_logo_root_domain(raw_addr)?;
 
-    let root = if let Some(mapped) = canonical_logo_domain(&domain) {
-        mapped.to_string()
-    } else if domain.ends_with(".facebookmail.com") {
-        "facebook.com".to_string()
-    } else {
-        if is_personal_or_relay_domain(&domain) {
-            return None;
-        }
-        let r = extract_registrable_domain(&domain)?;
-        if is_personal_or_relay_domain(&r) {
-            return None;
-        }
-        canonical_logo_domain(&r).map(str::to_string).unwrap_or(r)
-    };
-
-    if is_trusted_company_domain(&root) || custom_domains.contains(&root) {
+    if custom_domains.contains(&root) {
+        Some(root)
+    } else if auth_verified && is_trusted_company_domain(&root) {
         Some(root)
     } else {
         None
@@ -223,6 +231,15 @@ pub fn spam_reason_indicates_auth_failure(spam_reason: &str) -> bool {
         || lc.contains("dmarc=fail")
         || lc.contains("dmarc=reject")
         || lc.contains("dkim=fail")
+}
+
+/// Return `true` if `raw_sender` matches any user-configured global blocked-sender rule.
+///
+/// Exact email patterns match any valid email address; domain patterns match the sender domain
+/// or its registrable root domain when that domain is not a personal/relay email provider.
+/// Always matches regardless of DMARC/DKIM authentication status.
+pub fn sender_matches_blocked(raw_sender: &str, blocked: &HashSet<String>) -> bool {
+    sender_matches_exception(raw_sender, false, blocked)
 }
 
 /// Return `true` if `raw_sender` matches any user-configured global spam exception and `auth_failed` is false.
@@ -1017,53 +1034,386 @@ pub fn is_automated_sender(raw: &str) -> bool {
         || cleaned.starts_with("donotreply")
 }
 
-fn is_personal_or_relay_domain(domain: &str) -> bool {
+/// Return `true` if `domain` (or its registrable root) is a personal webmail, ISP, or relay email provider.
+pub fn is_personal_or_relay_domain(domain: &str) -> bool {
+    is_personal_or_relay_exact(domain)
+        || extract_registrable_domain(domain)
+            .is_some_and(|root| root != domain && is_personal_or_relay_exact(&root))
+}
+
+fn is_personal_or_relay_exact(domain: &str) -> bool {
+    // Major multi-TLD global consumer webmail families
+    if let Some((brand, tld)) = domain.split_once('.') {
+        const PERSONAL_BRAND_TLDS: &[(&str, &[&str])] = &[
+            ("outlook", &["com", "fr", "de", "co.uk", "es", "it", "be", "nl", "pt", "ie", "dk", "se", "jp", "kr", "sa", "com.au", "com.br", "com.mx", "co.nz", "in", "at", "ch", "cz", "pl", "hu", "gr"]),
+            ("hotmail", &["com", "fr", "de", "co.uk", "es", "it", "be", "nl", "ca", "se", "ch", "jp", "co.nz", "com.au", "com.br", "com.mx", "com.ar", "co.za", "gr", "dk", "no", "fi"]),
+            ("live", &["com", "fr", "de", "co.uk", "es", "it", "be", "nl", "ca", "se", "dk", "no", "jp", "cn", "ru", "in", "com.au", "com.mx", "com.ar", "com.pt", "co.za", "ie", "at"]),
+            ("yahoo", &["com", "fr", "de", "co.uk", "es", "it", "be", "nl", "ca", "se", "dk", "no", "ie", "gr", "pl", "ro", "in", "co.in", "co.jp", "co.id", "co.nz", "com.au", "com.br", "com.mx", "com.ar", "com.tw", "com.hk", "com.sg", "com.ph", "com.my", "com.vn"]),
+            ("gmx", &["com", "net", "de", "fr", "at", "ch", "li", "us", "co.uk", "es", "it", "eu"]),
+            ("aol", &["com", "fr", "de", "co.uk", "ca", "it", "es", "jp", "com.au"]),
+            ("fastmail", &["com", "fm", "us", "co.uk", "net", "org", "to", "cn", "es", "jp", "nl", "se"]),
+            ("posteo", &["de", "net", "org", "eu", "com", "at", "ch", "co", "dk", "es", "fi", "fr", "ie", "in", "it", "jp", "li", "lu", "me", "mx", "nl", "no", "pl", "pt", "se", "uk", "us"]),
+            ("tiscali", &["it", "co.uk", "fr", "nl", "be", "de", "cz"]),
+            ("yopmail", &["com", "fr", "net"]),
+        ];
+        if PERSONAL_BRAND_TLDS
+            .iter()
+            .any(|(b, tlds)| *b == brand && tlds.contains(&tld))
+        {
+            return true;
+        }
+    }
+
     matches!(
         domain,
+        // Google
         "gmail.com"
             | "googlemail.com"
-            | "outlook.com"
-            | "hotmail.com"
-            | "hotmail.fr"
-            | "hotmail.co.uk"
-            | "hotmail.de"
-            | "live.com"
-            | "live.fr"
+            // Microsoft legacy
             | "msn.com"
-            | "yahoo.com"
-            | "yahoo.fr"
-            | "yahoo.co.uk"
-            | "yahoo.de"
-            | "yahoo.co.jp"
+            | "passport.com"
+            | "windowslive.com"
+            // Yahoo / AOL legacy
             | "ymail.com"
+            | "rocketmail.com"
+            | "myyahoo.com"
+            | "aim.com"
+            // Apple & Hide My Email
             | "icloud.com"
             | "me.com"
             | "mac.com"
+            | "privaterelay.appleid.com"
+            // Proton & Proton Pass aliases
             | "proton.me"
             | "protonmail.com"
+            | "protonmail.ch"
             | "pm.me"
+            | "passmail.net"
+            | "passinbox.com"
+            | "passfwd.com"
+            // US & Canada ISPs
+            | "comcast.net"
+            | "xfinity.com"
+            | "verizon.net"
+            | "att.net"
+            | "sbcglobal.net"
+            | "bellsouth.net"
+            | "ameritech.net"
+            | "pacbell.net"
+            | "swbell.net"
+            | "prodigy.net"
+            | "flash.net"
+            | "nvbell.net"
+            | "snet.net"
+            | "cox.net"
+            | "charter.net"
+            | "spectrum.net"
+            | "rr.com"
+            | "roadrunner.com"
+            | "twc.com"
+            | "earthlink.net"
+            | "mindspring.com"
+            | "optonline.net"
+            | "optimum.net"
+            | "juno.com"
+            | "netzero.net"
+            | "netzero.com"
+            | "frontier.com"
+            | "frontiernet.net"
+            | "centurylink.net"
+            | "q.com"
+            | "windstream.net"
+            | "embarqmail.com"
+            | "mediacombb.net"
+            | "suddenlink.net"
+            | "rcn.com"
+            | "wowway.com"
+            | "sonic.net"
+            | "shaw.ca"
+            | "sympatico.ca"
+            | "telus.net"
+            | "videotron.ca"
+            | "bell.net"
+            | "cogeco.ca"
+            | "cgocable.ca"
+            | "eastlink.ca"
+            | "sasktel.net"
+            | "globetrotter.net"
+            // UK & Ireland ISPs
+            | "btinternet.com"
+            | "btopenworld.com"
+            | "talk21.com"
+            | "sky.com"
+            | "virginmedia.com"
+            | "virgin.net"
+            | "ntlworld.com"
+            | "blueyonder.co.uk"
+            | "talktalk.net"
+            | "plus.com"
+            | "fsmail.net"
+            | "lineone.net"
+            | "supanet.com"
+            | "tesco.net"
+            | "eircom.net"
+            | "eir.ie"
+            | "vodafone.ie"
+            | "upcmail.ie"
+            // DACH (Germany, Austria, Switzerland) ISPs & webmail
+            | "web.de"
+            | "t-online.de"
+            | "freenet.de"
+            | "arcor.de"
+            | "vodafone.de"
+            | "1und1.de"
+            | "online.de"
+            | "onlinehome.de"
+            | "email.de"
+            | "kabelmail.de"
+            | "unitybox.de"
+            | "o2online.de"
+            | "alice-dsl.de"
+            | "alice-dsl.net"
+            | "versanet.de"
+            | "ewetel.net"
+            | "osnanet.de"
+            | "netcologne.de"
+            | "mnet-online.de"
+            | "aon.at"
+            | "a1.net"
+            | "chello.at"
+            | "inode.at"
+            | "liwest.at"
+            | "bluewin.ch"
+            | "sunrise.ch"
+            | "hispeed.ch"
+            | "cablecom.ch"
+            | "vtx.ch"
+            | "romandie.com"
+            | "netplus.ch"
+            | "citycable.ch"
+            // Benelux (Netherlands, Belgium) ISPs
+            | "ziggo.nl"
+            | "kpnmail.nl"
+            | "kpnplanet.nl"
+            | "planet.nl"
+            | "hetnet.nl"
+            | "xs4all.nl"
+            | "chello.nl"
+            | "home.nl"
+            | "upcmail.nl"
+            | "casema.nl"
+            | "quicknet.nl"
+            | "telfort.nl"
+            | "zonnet.nl"
+            | "caiway.nl"
+            | "solcon.nl"
+            | "zeelandnet.nl"
+            | "skynet.be"
+            | "telenet.be"
+            | "scarlet.be"
+            | "voo.be"
+            | "belgacom.net"
+            | "pandora.be"
+            | "edpnet.be"
+            | "base.be"
+            // France ISPs & personal webmail
             | "orange.fr"
             | "wanadoo.fr"
             | "free.fr"
+            | "aliceadsl.fr"
             | "sfr.fr"
             | "neuf.fr"
+            | "cegetel.net"
+            | "club-internet.fr"
+            | "numericable.fr"
+            | "numericable.com"
+            | "noos.fr"
             | "laposte.net"
             | "bbox.fr"
-            | "gmx.com"
-            | "gmx.fr"
-            | "gmx.de"
-            | "web.de"
-            | "t-online.de"
-            | "aol.com"
-            | "zoho.com"
-            | "fastmail.com"
-            | "tutanota.com"
-            | "tuta.com"
+            | "voila.fr"
+            | "caramail.com"
+            | "caramail.fr"
+            | "libertysurf.fr"
+            | "worldonline.fr"
+            | "9online.fr"
+            | "nordnet.fr"
+            | "dartybox.com"
+            | "infonie.fr"
+            | "tele2.fr"
+            | "estvideo.fr"
+            | "mailo.com"
+            | "netcourrier.com"
+            | "lilo.org"
+            | "etik.com"
+            | "ik.me"
+            | "infomaniak.com"
+            // Southern Europe (Italy, Spain, Portugal) ISPs & webmail
+            | "libero.it"
+            | "virgilio.it"
+            | "alice.it"
+            | "tin.it"
+            | "tim.it"
+            | "fastwebnet.it"
+            | "email.it"
+            | "katamail.com"
+            | "inwind.it"
+            | "iol.it"
+            | "blu.it"
+            | "windtre.it"
+            | "telefonica.net"
+            | "terra.es"
+            | "ono.com"
+            | "jazztel.es"
+            | "ya.com"
+            | "eresmas.com"
+            | "wanadoo.es"
+            | "orange.es"
+            | "sapo.pt"
+            | "clix.pt"
+            | "netcabo.pt"
+            | "iol.pt"
+            // Central & Eastern Europe / CIS webmail & ISPs
+            | "wp.pl"
+            | "onet.pl"
+            | "interia.pl"
+            | "o2.pl"
+            | "tlen.pl"
+            | "gazeta.pl"
+            | "poczta.fm"
+            | "seznam.cz"
+            | "email.cz"
+            | "post.cz"
+            | "centrum.cz"
+            | "volny.cz"
+            | "azet.sk"
+            | "centrum.sk"
+            | "freemail.hu"
+            | "citromail.hu"
             | "yandex.com"
             | "yandex.ru"
+            | "ya.ru"
             | "mail.ru"
+            | "bk.ru"
+            | "inbox.ru"
+            | "list.ru"
+            | "rambler.ru"
+            | "ukr.net"
+            | "i.ua"
+            | "meta.ua"
+            // Nordics ISPs & webmail
+            | "telia.com"
+            | "comhem.se"
+            | "bredband.net"
+            | "spray.se"
+            | "passagen.se"
+            | "online.no"
+            | "broadpark.no"
+            | "getmail.no"
+            | "mail.dk"
+            | "tdcadsl.dk"
+            | "stofanet.dk"
+            | "youmail.dk"
+            | "jubii.dk"
+            | "luukku.com"
+            | "kolumbus.fi"
+            | "elisa.fi"
+            | "saunalahti.fi"
+            | "suomi24.fi"
+            | "pp.inet.fi"
+            // Oceania (Australia, New Zealand) ISPs
+            | "bigpond.com"
+            | "bigpond.net.au"
+            | "optusnet.com.au"
+            | "iinet.net.au"
+            | "internode.on.net"
+            | "tpg.com.au"
+            | "dodo.com.au"
+            | "westnet.com.au"
+            | "xtra.co.nz"
+            | "spark.co.nz"
+            | "slingshot.co.nz"
+            | "orcon.net.nz"
+            // Latin America webmail & ISPs
+            | "uol.com.br"
+            | "bol.com.br"
+            | "terra.com.br"
+            | "ig.com.br"
+            | "globo.com"
+            | "globomail.com"
+            | "r7.com"
+            | "prodigy.net.mx"
+            | "infinitummail.com"
+            // Asia (Japan, Korea, China, India) webmail & mobile/ISP carriers
+            | "naver.com"
+            | "daum.net"
+            | "hanmail.net"
+            | "nate.com"
+            | "kakao.com"
             | "qq.com"
+            | "foxmail.com"
             | "163.com"
+            | "126.com"
+            | "yeah.net"
+            | "sina.com"
+            | "sina.cn"
+            | "sohu.com"
+            | "aliyun.com"
+            | "rediffmail.com"
+            | "docomo.ne.jp"
+            | "ezweb.ne.jp"
+            | "au.com"
+            | "softbank.ne.jp"
+            | "nifty.com"
+            | "biglobe.ne.jp"
+            | "ocn.ne.jp"
+            | "so-net.ne.jp"
+            | "plala.or.jp"
+            // Global personal webmail, privacy mail, aliases & disposable addresses
+            | "zoho.com"
+            | "zohomail.com"
+            | "zohomail.eu"
+            | "hey.com"
+            | "mail.com"
+            | "email.com"
+            | "usa.com"
+            | "iname.com"
+            | "europe.com"
+            | "tutanota.com"
+            | "tutanota.de"
+            | "tuta.com"
+            | "tutamail.com"
+            | "keemail.me"
+            | "mailbox.org"
+            | "mailfence.com"
+            | "hushmail.com"
+            | "hush.com"
+            | "runbox.com"
+            | "startmail.com"
+            | "skiff.com"
+            | "disroot.org"
+            | "riseup.net"
+            | "autistici.org"
+            | "migadu.com"
+            | "pobox.com"
+            | "kolabnow.com"
+            | "lavabit.com"
+            | "cock.li"
+            | "duck.com"
+            | "mozmail.com"
+            | "simplelogin.com"
+            | "simplelogin.co"
+            | "simplelogin.io"
+            | "slmail.me"
+            | "aleeas.com"
+            | "anonaddy.com"
+            | "addy.io"
+            | "guerrillamail.com"
+            | "temp-mail.org"
+            | "10minutemail.com"
+            | "trashmail.com"
+            | "sharklasers.com"
+            | "mailinator.com"
+            // Transactional relays
             | "sendgrid.net"
             | "amazonses.com"
             | "mailgun.org"
@@ -1479,10 +1829,15 @@ mod tests {
         );
         assert_eq!(logo_lookup_domain("Admin <a@127.0.0.1>", false, true), None);
 
-        // User-authorized custom domains resolve only when valid and authenticated
-        let custom: HashSet<String> = ["my-regional-bank.example".to_string()]
-            .into_iter()
-            .collect();
+        // User-authorized custom domains resolve on non-spam mail (verified or unverified),
+        // but still never on spam or personal webmail providers.
+        let custom: HashSet<String> = [
+            "my-regional-bank.example".to_string(),
+            "credit-agricole.fr".to_string(),
+            "gmail.com".to_string(),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
             logo_lookup_domain_with_custom(
                 "My Bank <info@mail.my-regional-bank.example>",
@@ -1499,7 +1854,31 @@ mod tests {
                 false,
                 false,
                 &custom,
+            )
+            .as_deref(),
+            Some("my-regional-bank.example")
+        );
+        assert_eq!(
+            logo_lookup_domain_with_custom(
+                "CA <contact@credit-agricole.fr>",
+                false,
+                false,
+                &custom,
+            )
+            .as_deref(),
+            Some("credit-agricole.fr")
+        );
+        assert_eq!(
+            logo_lookup_domain_with_custom(
+                "My Bank <info@mail.my-regional-bank.example>",
+                true,
+                false,
+                &custom,
             ),
+            None
+        );
+        assert_eq!(
+            logo_lookup_domain_with_custom("Alice <alice@gmail.com>", false, false, &custom),
             None
         );
 
@@ -1508,6 +1887,25 @@ mod tests {
             Some("mybank.example")
         );
         assert_eq!(normalize_custom_logo_domain("gmail.com"), None);
+        assert_eq!(normalize_custom_logo_domain("mail.orange.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("wanadoo.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("free.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("sfr.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("bbox.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("laposte.net"), None);
+        assert_eq!(normalize_custom_logo_domain("outlook.fr"), None);
+        assert_eq!(normalize_custom_logo_domain("comcast.net"), None);
+        assert_eq!(normalize_custom_logo_domain("btinternet.com"), None);
+        assert_eq!(normalize_custom_logo_domain("privaterelay.appleid.com"), None);
+        assert_eq!(normalize_custom_logo_domain("mozmail.com"), None);
+        assert_eq!(normalize_custom_logo_domain("bigpond.net.au"), None);
+        assert_eq!(normalize_custom_logo_domain("naver.com"), None);
+        assert_eq!(normalize_custom_logo_domain("wp.pl"), None);
+        assert_eq!(normalize_custom_logo_domain("seznam.cz"), None);
+        assert_eq!(normalize_custom_logo_domain("uol.com.br"), None);
+        assert_eq!(normalize_custom_logo_domain("1und1.de"), None);
+        assert_eq!(normalize_custom_logo_domain("aon.at"), None);
+        assert_eq!(normalize_custom_logo_domain("docomo.ne.jp"), None);
         assert_eq!(normalize_custom_logo_domain("127.0.0.1"), None);
         assert_eq!(normalize_custom_logo_domain("xn--fake-9ya.com"), None);
     }

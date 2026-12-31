@@ -1251,10 +1251,10 @@ pub fn parse_for_index(
     mbox_length: u64,
 ) -> IndexedMessage {
     let empty = HashSet::new();
-    parse_for_index_with_rules(raw, source_file, mbox_offset, mbox_length, &empty, &empty)
+    parse_for_index_with_rules(raw, source_file, mbox_offset, mbox_length, &empty, &empty, &empty)
 }
 
-/// Test shorthand for [`parse_for_index_with_rules`] with an empty spam-exception set.
+/// Test shorthand for [`parse_for_index_with_rules`] with empty spam-exception and blocked-sender sets.
 #[cfg(test)]
 pub fn parse_for_index_with_custom(
     raw: &[u8],
@@ -1271,11 +1271,12 @@ pub fn parse_for_index_with_custom(
         mbox_length,
         custom_domains,
         &empty,
+        &empty,
     )
 }
 
 /// Parse a raw message slice into an `IndexedMessage` ready for SQLite FTS5 insertion,
-/// honoring user-authorized custom domains and global sender/domain spam exceptions.
+/// honoring user-authorized custom domains, global spam exceptions, and global blocked-sender rules.
 pub fn parse_for_index_with_rules(
     raw: &[u8],
     source_file: &str,
@@ -1283,6 +1284,7 @@ pub fn parse_for_index_with_rules(
     mbox_length: u64,
     custom_domains: &HashSet<String>,
     spam_exceptions: &HashSet<String>,
+    blocked_senders: &HashSet<String>,
 ) -> IndexedMessage {
     let sig = classify_headers_detailed(raw);
     let is_starred_header = sig.starred;
@@ -1367,10 +1369,11 @@ pub fn parse_for_index_with_rules(
                     .is_some_and(|root| custom_domains.contains(&root))
         });
 
-    let spam_exempt =
-        crate::brands::sender_matches_exception(&sender, sig.auth_failed, spam_exceptions);
+    let sender_blocked = crate::brands::sender_matches_blocked(&sender, blocked_senders);
+    let spam_exempt = !sender_blocked
+        && crate::brands::sender_matches_exception(&sender, sig.auth_failed, spam_exceptions);
 
-    if folder != "sent" && !spam_exempt {
+    if folder != "sent" && !spam_exempt && !sender_blocked {
         analyze_phishing_heuristics(
             &msg,
             &subject,
@@ -1387,9 +1390,12 @@ pub fn parse_for_index_with_rules(
         }
     }
 
-    // Only flag as spam/suspicious if score >= 6 or a strong header rule triggered,
-    // unless the sender matches a global user exception without auth failures.
-    let (is_spam, spam_reason) = if folder != "sent" && spam_exempt {
+    // Blocked senders always route to Spam. Otherwise flag as spam/suspicious if score >= 6
+    // or a strong header rule triggered, unless exempted without auth failures.
+    let (is_spam, spam_reason) = if folder != "sent" && sender_blocked {
+        folder = "spam".to_string();
+        (true, "Blocked sender".to_string())
+    } else if folder != "sent" && spam_exempt {
         folder = "inbox".to_string();
         (false, String::new())
     } else if folder != "sent" && (high_conf_spam || score >= 6) {
@@ -1881,6 +1887,7 @@ mod tests {
             noisy_raw.len() as u64,
             &empty,
             &exceptions,
+            &empty,
         );
         assert_eq!(exempt_idx.folder, "inbox");
         assert!(!exempt_idx.is_spam);
@@ -1902,8 +1909,35 @@ mod tests {
             forged_raw.len() as u64,
             &empty,
             &exceptions,
+            &empty,
         );
         assert_eq!(forged_idx.folder, "spam");
         assert!(forged_idx.is_spam);
+
+        // Blocked senders always route to Spam, even if DMARC passes and even if also in exceptions
+        let blocked: HashSet<String> = ["spam-shop.example".to_string()].into_iter().collect();
+        let clean_blocked_raw = concat!(
+            "Delivered-To: user@example.com\r\n",
+            "Authentication-Results: mx.example; dmarc=pass spf=pass\r\n",
+            "From: Promo <promo@mail.spam-shop.example>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Big Sale\r\n",
+            "Message-ID: <blk1@spam-shop.example>\r\n",
+            "\r\n",
+            "Buy now.\r\n"
+        );
+        let blocked_idx = parse_for_index_with_rules(
+            clean_blocked_raw.as_bytes(),
+            "test.mbox",
+            0,
+            clean_blocked_raw.len() as u64,
+            &empty,
+            &blocked,
+            &blocked,
+        );
+        assert_eq!(blocked_idx.folder, "spam");
+        assert!(blocked_idx.is_spam);
+        assert!(!blocked_idx.auth_verified);
+        assert_eq!(blocked_idx.spam_reason, "Blocked sender");
     }
 }

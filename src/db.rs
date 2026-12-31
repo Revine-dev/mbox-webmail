@@ -176,6 +176,16 @@ pub fn init_schema(db_path: &Path) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS blocked_senders (
+            pattern TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS deleted_messages (
+            msg_uid TEXT PRIMARY KEY,
+            deleted_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
             msg_uid TEXT NOT NULL,
@@ -298,6 +308,8 @@ pub fn rebuild_index(
     init_schema(db_path)?;
     let custom_domains = list_custom_logo_domain_set(db_path).unwrap_or_default();
     let spam_exceptions = list_spam_exception_set(db_path).unwrap_or_default();
+    let blocked_senders = list_blocked_sender_set(db_path).unwrap_or_default();
+    let deleted_uids = list_deleted_msg_uid_set(db_path).unwrap_or_default();
     let files = collect_all_mbox_files(mbox_roots)?;
 
     let mut conn = Connection::open(db_path)?;
@@ -350,7 +362,11 @@ pub fn rebuild_index(
                     length,
                     &custom_domains,
                     &spam_exceptions,
+                    &blocked_senders,
                 );
+                if deleted_uids.contains(&parsed.msg_uid) {
+                    return Ok(());
+                }
                 if parsed.folder == "inbox" {
                     inbox_count += 1;
                 } else {
@@ -1111,13 +1127,22 @@ pub fn set_folder_override(
     Ok(Some(folder.to_string()))
 }
 
-/// Apply a bulk action (`star`, `unstar`, `archive`, `inbox`, `spam`, `trash`, or `restore`)
-/// across multiple message IDs inside a single SQLite transaction.
+/// Apply a bulk action (`star`, `unstar`, `archive`, `inbox`, `spam`, `trash`, `restore`, or
+/// `delete_forever`) across multiple message IDs inside a single SQLite transaction.
+///
+/// `delete_forever` only deletes messages currently in `trash`, returning `Ok(None)` if none match.
 pub fn batch_update_messages(
     db_path: &Path,
     ids: &[i64],
     action: &str,
 ) -> rusqlite::Result<Option<usize>> {
+    if action == "delete_forever" {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let deleted = delete_trashed_messages(db_path, ids)?;
+        return Ok((deleted > 0).then_some(deleted));
+    }
     if ids.is_empty()
         || !matches!(
             action,
@@ -1174,6 +1199,157 @@ pub fn batch_update_messages(
 
     tx.commit()?;
     Ok(Some(updated))
+}
+
+/// Return all permanently deleted message UIDs (tombstones honored across reindexes).
+pub fn list_deleted_msg_uid_set(db_path: &Path) -> rusqlite::Result<HashSet<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT msg_uid FROM deleted_messages")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+/// Permanently delete the given message `ids` **only if** their effective folder is `trash`.
+///
+/// Removes matching rows from `messages`, `messages_fts`, and `user_flags`, and records their
+/// `msg_uid` in `deleted_messages` so they stay deleted across future reindexes (without modifying
+/// read-only `.mbox` archive files on disk).
+pub fn delete_trashed_messages(db_path: &Path, ids: &[i64]) -> rusqlite::Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut deleted = 0usize;
+    {
+        let mut find_trashed = tx.prepare_cached(
+            "SELECT m.id, m.msg_uid, m.subject, m.sender, m.recipients, m.body_text, m.attachment_names
+             FROM messages m
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE m.id = ?1 AND COALESCE(u.folder_override, m.folder) = 'trash'",
+        )?;
+        let mut add_tombstone = tx.prepare_cached(
+            "INSERT INTO deleted_messages (msg_uid, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(msg_uid) DO UPDATE SET deleted_at = excluded.deleted_at",
+        )?;
+        let mut del_fts = tx.prepare_cached(
+            "INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, body_text, attachment_names)
+             VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut del_msg = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+        let mut del_flag = tx.prepare_cached("DELETE FROM user_flags WHERE msg_uid = ?1")?;
+
+        let mut seen = HashSet::new();
+        for &id in ids.iter().take(500) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let row: Option<(i64, String, String, String, String, String, String)> = find_trashed
+                .query_row(params![id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .optional()?;
+            let Some((row_id, uid, subject, sender, recipients, body_text, attachment_names)) = row
+            else {
+                continue;
+            };
+            add_tombstone.execute(params![uid, now])?;
+            del_fts.execute(params![
+                row_id,
+                subject,
+                sender,
+                recipients,
+                body_text,
+                attachment_names
+            ])?;
+            del_msg.execute(params![row_id])?;
+            del_flag.execute(params![uid])?;
+            deleted += 1;
+        }
+    }
+
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Permanently delete every message currently in `trash`, recording tombstones so they stay
+/// deleted across reindexes.
+pub fn empty_trash(db_path: &Path) -> rusqlite::Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let trashed: Vec<(i64, String, String, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT m.id, m.msg_uid, m.subject, m.sender, m.recipients, m.body_text, m.attachment_names
+             FROM messages m
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE COALESCE(u.folder_override, m.folder) = 'trash'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let deleted = trashed.len();
+    {
+        let mut add_tombstone = tx.prepare_cached(
+            "INSERT INTO deleted_messages (msg_uid, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(msg_uid) DO UPDATE SET deleted_at = excluded.deleted_at",
+        )?;
+        let mut del_fts = tx.prepare_cached(
+            "INSERT INTO messages_fts(messages_fts, rowid, subject, sender, recipients, body_text, attachment_names)
+             VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut del_msg = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+        let mut del_flag = tx.prepare_cached("DELETE FROM user_flags WHERE msg_uid = ?1")?;
+
+        for (row_id, uid, subject, sender, recipients, body_text, attachment_names) in trashed {
+            add_tombstone.execute(params![uid, now])?;
+            del_fts.execute(params![
+                row_id,
+                subject,
+                sender,
+                recipients,
+                body_text,
+                attachment_names
+            ])?;
+            del_msg.execute(params![row_id])?;
+            del_flag.execute(params![uid])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(deleted)
 }
 
 /// Fast autocomplete suggestions for Gmail-like search bar (contacts + matching messages).
@@ -1382,6 +1558,7 @@ pub fn add_spam_exception(db_path: &Path, pattern: &str) -> rusqlite::Result<usi
          ON CONFLICT(pattern) DO UPDATE SET created_at = excluded.created_at",
         params![pattern, now],
     )?;
+    tx.execute("DELETE FROM blocked_senders WHERE pattern = ?1", params![pattern])?;
 
     let mut pat_set = HashSet::new();
     pat_set.insert(pattern.to_string());
@@ -1511,6 +1688,181 @@ pub fn remove_spam_exception(db_path: &Path, pattern: &str) -> rusqlite::Result<
     Ok(())
 }
 
+/// Return all user-configured global blocked-sender patterns sorted alphabetically.
+pub fn list_blocked_senders(db_path: &Path) -> rusqlite::Result<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT pattern FROM blocked_senders ORDER BY pattern ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Return all user-configured global blocked-sender patterns as a lookup set.
+pub fn list_blocked_sender_set(db_path: &Path) -> rusqlite::Result<HashSet<String>> {
+    Ok(list_blocked_senders(db_path)?.into_iter().collect())
+}
+
+/// Add a global blocked-sender `pattern` (normalized exact email or company domain), remove any
+/// conflicting trusted-sender exception for the same pattern, and immediately move matching
+/// non-trashed/non-sent messages to `spam`.
+pub fn add_blocked_sender(db_path: &Path, pattern: &str) -> rusqlite::Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT INTO blocked_senders (pattern, created_at) VALUES (?1, ?2)
+         ON CONFLICT(pattern) DO UPDATE SET created_at = excluded.created_at",
+        params![pattern, now],
+    )?;
+    tx.execute("DELETE FROM spam_exceptions WHERE pattern = ?1", params![pattern])?;
+
+    let mut pat_set = HashSet::new();
+    pat_set.insert(pattern.to_string());
+
+    let mut to_block = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT m.msg_uid, m.sender, COALESCE(u.folder_override, m.folder)
+             FROM messages m
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE COALESCE(u.folder_override, m.folder) NOT IN ('spam', 'trash', 'sent')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (uid, sender, _eff_folder) = row;
+            if crate::brands::sender_matches_blocked(&sender, &pat_set) {
+                to_block.push(uid);
+            }
+        }
+    }
+
+    let blocked_count = to_block.len();
+    {
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO user_flags (msg_uid, is_starred, folder_override) VALUES (?1, 0, 'spam')
+             ON CONFLICT(msg_uid) DO UPDATE SET folder_override = 'spam'",
+        )?;
+        for uid in to_block {
+            upsert.execute(params![uid])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(blocked_count)
+}
+
+/// Block the sender of message `id` globally (refusing Sent messages), returning the added pattern.
+pub fn block_sender_for_message(
+    db_path: &Path,
+    id: i64,
+) -> rusqlite::Result<Result<String, &'static str>> {
+    let conn = Connection::open(db_path)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT sender, folder FROM messages WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    drop(conn);
+
+    let Some((sender, folder)) = row else {
+        return Ok(Err("notfound"));
+    };
+    if folder == "sent" {
+        return Ok(Err("sent"));
+    }
+    let Some(email) = crate::brands::extract_sender_email(&sender) else {
+        return Ok(Err("invalid_sender"));
+    };
+    add_blocked_sender(db_path, &email)?;
+    Ok(Ok(email))
+}
+
+/// Remove `pattern` from `blocked_senders` and restore messages that were placed in Spam solely by
+/// `pattern` (and are not covered by another remaining blocked-sender rule) back to Inbox.
+pub fn remove_blocked_sender(db_path: &Path, pattern: &str) -> rusqlite::Result<()> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM blocked_senders WHERE pattern = ?1", params![pattern])?;
+
+    let remaining: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT pattern FROM blocked_senders")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        rows
+    };
+
+    let mut removed_set = HashSet::new();
+    removed_set.insert(pattern.to_string());
+
+    let mut to_clear_override = Vec::new();
+    let mut to_unblock_indexed = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT m.msg_uid, m.sender, m.is_spam, m.spam_reason, u.folder_override
+             FROM messages m
+             LEFT JOIN user_flags u ON u.msg_uid = m.msg_uid
+             WHERE (m.is_spam = 0 AND u.folder_override = 'spam')
+                OR (m.is_spam = 1 AND m.spam_reason = 'Blocked sender')",
+        )?;
+        for row in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .flatten()
+        {
+            let (uid, sender, is_spam, spam_reason, folder_override) = row;
+            if crate::brands::sender_matches_blocked(&sender, &removed_set)
+                && !crate::brands::sender_matches_blocked(&sender, &remaining)
+            {
+                if is_spam && spam_reason == "Blocked sender" {
+                    to_unblock_indexed.push(uid.clone());
+                }
+                if folder_override.as_deref() == Some("spam") {
+                    to_clear_override.push(uid);
+                }
+            }
+        }
+    }
+
+    {
+        let mut clear =
+            tx.prepare_cached("UPDATE user_flags SET folder_override = NULL WHERE msg_uid = ?1")?;
+        for uid in to_clear_override {
+            clear.execute(params![uid])?;
+        }
+    }
+    {
+        let mut unblock = tx.prepare_cached(
+            "UPDATE messages SET folder = 'inbox', is_spam = 0, spam_reason = '' WHERE msg_uid = ?1",
+        )?;
+        for uid in to_unblock_indexed {
+            unblock.execute(params![uid])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1591,6 +1943,133 @@ mod tests {
         assert_eq!(get_message_location(&db_path, 1).unwrap().unwrap().folder, "spam");
         assert!(get_message_location(&db_path, 1).unwrap().unwrap().is_spam);
         assert_eq!(get_message_location(&db_path, 3).unwrap().unwrap().folder, "trash");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_senders_add_remove_and_override_trust() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_db_blk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.db");
+        init_schema(&db_path).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (id, msg_uid, folder, subject, thread_key, sender, recipients, date_str, ts, snippet, body_text, has_attachments, attachment_names, is_spam, auth_verified, spam_reason, source_file, mbox_offset, mbox_length)
+             VALUES
+             (1, 'b1', 'inbox', 'Deals', 'deals', 'Promo <promo@mail.noisy.example>', 'user@example.com', 'Dec 30', 100, '', '', 0, '', 0, 1, '', 'a.mbox', 0, 100),
+             (2, 'b2', 'sent', 'Reply', 'reply', 'Me <me@noisy.example>', 'other@example.com', 'Dec 30', 200, '', '', 0, '', 0, 0, '', 'a.mbox', 100, 100),
+             (3, 'b3', 'inbox', 'Trashed', 'tr', 'Promo <promo@mail.noisy.example>', 'user@example.com', 'Dec 30', 300, '', '', 0, '', 0, 1, '', 'a.mbox', 200, 100),
+             (4, 'b4', 'spam', 'Indexed Blocked', 'ib', 'Promo <promo@mail.noisy.example>', 'user@example.com', 'Dec 30', 400, '', '', 0, '', 1, 0, 'Blocked sender', 'a.mbox', 300, 100)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        set_folder_override(&db_path, 3, "trash").unwrap();
+        // Adding trust exception promotes b4 from spam to inbox; blocking then overrides trust and moves b1 & b4 to spam
+        add_spam_exception(&db_path, "noisy.example").unwrap();
+        assert_eq!(get_message_location(&db_path, 4).unwrap().unwrap().folder, "inbox");
+
+        // Blocking removes conflicting trust exception, moves b1 & b4 to spam, leaves sent b2 & trashed b3 untouched
+        let moved = add_blocked_sender(&db_path, "noisy.example").unwrap();
+        assert_eq!(moved, 2);
+        assert!(list_spam_exceptions(&db_path).unwrap().is_empty());
+        assert_eq!(list_blocked_senders(&db_path).unwrap(), vec!["noisy.example"]);
+        assert_eq!(get_message_location(&db_path, 1).unwrap().unwrap().folder, "spam");
+        assert!(get_message_location(&db_path, 1).unwrap().unwrap().is_spam);
+        assert_eq!(get_message_location(&db_path, 2).unwrap().unwrap().folder, "sent");
+        assert_eq!(get_message_location(&db_path, 3).unwrap().unwrap().folder, "trash");
+
+        // Sent message cannot be blocked via block_sender_for_message
+        assert_eq!(block_sender_for_message(&db_path, 2).unwrap(), Err("sent"));
+
+        // Removing block restores both override-blocked b1 and index-blocked b4 to inbox without touching trashed b3
+        remove_blocked_sender(&db_path, "noisy.example").unwrap();
+        assert_eq!(get_message_location(&db_path, 1).unwrap().unwrap().folder, "inbox");
+        assert!(!get_message_location(&db_path, 1).unwrap().unwrap().is_spam);
+        assert_eq!(get_message_location(&db_path, 4).unwrap().unwrap().folder, "inbox");
+        assert!(!get_message_location(&db_path, 4).unwrap().unwrap().is_spam);
+        assert_eq!(get_message_location(&db_path, 3).unwrap().unwrap().folder, "trash");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permanent_delete_only_in_trash_and_persists_across_reindex() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mbox_db_del_trash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mbox_dir = dir.join("mbox");
+        std::fs::create_dir_all(&mbox_dir).unwrap();
+        let db_path = dir.join("mail.db");
+
+        let mbox_content = concat!(
+            "From MAILER-DAEMON Fri Dec 30 10:00:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Alice <alice@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Keep this inbox mail\r\n",
+            "Message-ID: <keep1@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 10:00:00 +0100\r\n",
+            "\r\n",
+            "Keep body uniquealpha\r\n",
+            "From MAILER-DAEMON Fri Dec 30 10:01:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Bob <bob@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Delete me from trash\r\n",
+            "Message-ID: <del1@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 10:01:00 +0100\r\n",
+            "\r\n",
+            "Trash body uniquebeta\r\n",
+            "From MAILER-DAEMON Fri Dec 30 10:02:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Carol <carol@example.com>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Second trashed mail\r\n",
+            "Message-ID: <del2@example.com>\r\n",
+            "Date: Wed, 30 Dec 2026 10:02:00 +0100\r\n",
+            "\r\n",
+            "Trash body uniquegamma\r\n"
+        );
+        std::fs::write(mbox_dir.join("a.mbox"), mbox_content).unwrap();
+        rebuild_index(&db_path, &[mbox_dir.clone()]).unwrap();
+
+        let (rows, _) = list_messages(&db_path, "all", "", 1, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        let keep_id = rows.iter().find(|r| r.subject.contains("Keep")).unwrap().id;
+        let del1_id = rows.iter().find(|r| r.subject.contains("Delete me")).unwrap().id;
+        let del2_id = rows.iter().find(|r| r.subject.contains("Second")).unwrap().id;
+
+        // Refuses deleting messages that are NOT in trash
+        assert_eq!(delete_trashed_messages(&db_path, &[keep_id, del1_id]).unwrap(), 0);
+        assert_eq!(batch_update_messages(&db_path, &[keep_id], "delete_forever").unwrap(), None);
+        assert!(get_message_location(&db_path, keep_id).unwrap().is_some());
+
+        // Move del1 and del2 to trash; permanently delete del1 (and try keep_id alongside it — keep_id must survive)
+        set_folder_override(&db_path, del1_id, "trash").unwrap();
+        set_folder_override(&db_path, del2_id, "trash").unwrap();
+        assert_eq!(batch_update_messages(&db_path, &[keep_id, del1_id], "delete_forever").unwrap(), Some(1));
+        assert!(get_message_location(&db_path, del1_id).unwrap().is_none());
+        assert!(get_message_location(&db_path, keep_id).unwrap().is_some());
+        // FTS search no longer returns deleted message
+        assert_eq!(list_messages(&db_path, "all", "uniquebeta", 1, 10).unwrap().1, 0);
+
+        // Empty Trash permanently removes del2 while keeping keep_id
+        assert_eq!(empty_trash(&db_path).unwrap(), 1);
+        assert!(get_message_location(&db_path, del2_id).unwrap().is_none());
+        assert_eq!(get_counts(&db_path).unwrap().trash, 0);
+        assert_eq!(get_counts(&db_path).unwrap().inbox, 1);
+
+        // Reindexing honors deleted_messages tombstones so deleted mail never returns
+        rebuild_index(&db_path, &[mbox_dir.clone()]).unwrap();
+        let (after, total) = list_messages(&db_path, "all", "", 1, 10).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(after[0].subject, "Keep this inbox mail");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

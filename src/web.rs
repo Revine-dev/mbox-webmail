@@ -119,6 +119,8 @@ pub struct UploadParams {
     pub logo_removed: Option<u8>,
     pub exc_added: Option<u8>,
     pub exc_removed: Option<u8>,
+    pub blk_added: Option<u8>,
+    pub blk_removed: Option<u8>,
     pub err: Option<String>,
 }
 
@@ -191,13 +193,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/manage/exceptions/delete",
             post(handle_delete_spam_exception),
         )
+        .route("/manage/blocked/add", post(handle_add_blocked_sender))
+        .route("/manage/blocked/delete", post(handle_delete_blocked_sender))
         .route("/reindex", post(handle_reindex))
         .route("/api/suggest", get(handle_suggest))
         .route("/api/logo/:domain", get(handle_logo))
         .route("/api/logo-force/:domain", post(handle_logo_force))
         .route("/api/star/:id", post(handle_toggle_star))
         .route("/api/move/:id", post(handle_move_folder))
+        .route("/api/delete/:id", post(handle_delete_message))
+        .route("/api/empty-trash", post(handle_empty_trash))
         .route("/api/trust-sender/:id", post(handle_trust_sender))
+        .route("/api/block-sender/:id", post(handle_block_sender))
         .route("/api/batch", post(handle_batch))
         .route("/favicon.svg", get(handle_favicon_svg))
         .route("/favicon.ico", get(handle_favicon_ico))
@@ -456,6 +463,32 @@ async fn handle_move_folder(
     }
 }
 
+async fn handle_delete_message(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::delete_trashed_messages(&db_path, &[id])).await {
+        Ok(Ok(deleted)) if deleted > 0 => {
+            (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+        }
+        Ok(Ok(_)) => (
+            StatusCode::BAD_REQUEST,
+            "Only messages in Trash can be permanently deleted",
+        )
+            .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+    }
+}
+
+async fn handle_empty_trash(State(state): State<Arc<AppState>>) -> Response {
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::empty_trash(&db_path)).await {
+        Ok(Ok(deleted)) => (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+    }
+}
+
 async fn handle_batch(
     State(state): State<Arc<AppState>>,
     Json(body): Json<BatchBody>,
@@ -486,6 +519,20 @@ async fn handle_trust_sender(
         )
             .into_response(),
         Ok(Ok(Err(_))) => (StatusCode::BAD_REQUEST, "Sender address cannot be trusted").into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+    }
+}
+
+async fn handle_block_sender(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::block_sender_for_message(&db_path, id)).await {
+        Ok(Ok(Ok(pattern))) => (StatusCode::OK, Json(json!({ "blocked": pattern }))).into_response(),
+        Ok(Ok(Err("notfound"))) => (StatusCode::NOT_FOUND, "Message not found").into_response(),
+        Ok(Ok(Err("sent"))) => (StatusCode::BAD_REQUEST, "Cannot block Sent messages").into_response(),
+        Ok(Ok(Err(_))) => (StatusCode::BAD_REQUEST, "Sender address cannot be blocked").into_response(),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
     }
 }
@@ -588,12 +635,13 @@ async fn handle_upload_page(
     let mbox_path = state.mbox_path.clone();
     let upload_dir = state.upload_dir.clone();
 
-    let (counts, files, custom_domains, spam_exceptions) = tokio::task::spawn_blocking(move || {
+    let (counts, files, custom_domains, spam_exceptions, blocked_senders) = tokio::task::spawn_blocking(move || {
         let counts = db::get_counts(&db_path).unwrap_or_default();
         let msg_counts = db::get_file_message_counts(&db_path).unwrap_or_default();
         let aliases = db::get_archive_aliases(&db_path).unwrap_or_default();
         let custom_domains = db::list_custom_logo_domains(&db_path).unwrap_or_default();
         let spam_exceptions = db::list_spam_exceptions(&db_path).unwrap_or_default();
+        let blocked_senders = db::list_blocked_senders(&db_path).unwrap_or_default();
         let mut all_files = Vec::new();
         for (source, root) in [("mbox", mbox_path), ("upload", upload_dir)] {
             if let Ok(list) = discover_mbox_files(&root) {
@@ -624,7 +672,7 @@ async fn handle_upload_page(
                 }
             }
         }
-        (counts, all_files, custom_domains, spam_exceptions)
+        (counts, all_files, custom_domains, spam_exceptions, blocked_senders)
     })
     .await
     .unwrap_or_default();
@@ -635,7 +683,7 @@ async fn handle_upload_page(
     } else if params.renamed == Some(1) {
         r##"<div class="alert-banner ok">Archive name updated.</div>"##.to_string()
     } else if params.logo_added == Some(1) {
-        r##"<div class="alert-banner ok">Authorized logo domain added. Verified emails from this domain can now display its website icon.</div>"##
+        r##"<div class="alert-banner ok">Authorized logo domain added. Non-spam emails from this domain can now display its website icon.</div>"##
             .to_string()
     } else if params.logo_removed == Some(1) {
         r##"<div class="alert-banner ok">Authorized logo domain removed and cached icon cleared.</div>"##
@@ -646,16 +694,24 @@ async fn handle_upload_page(
     } else if params.exc_removed == Some(1) {
         r##"<div class="alert-banner ok">Trusted sender rule removed and matching spam-flagged messages restored to Spam.</div>"##
             .to_string()
+    } else if params.blk_added == Some(1) {
+        r##"<div class="alert-banner ok">Blocked sender rule added. Matching messages have been moved to Spam.</div>"##
+            .to_string()
+    } else if params.blk_removed == Some(1) {
+        r##"<div class="alert-banner ok">Blocked sender rule removed and messages blocked only by this rule restored to Inbox.</div>"##
+            .to_string()
     } else if let Some(err) = params.err.as_deref() {
         let msg = match err {
             "readonly" => "Cannot remove this archive because its storage directory is mounted read-only.",
             "notfound" => "Archive could not be found.",
             "exists" => "An archive with that name already exists.",
             "rename_failed" => "Failed renaming the archive.",
-            "bad_logo_domain" => "Enter a valid company domain (e.g. mybank.example). IP addresses, Punycode, and personal webmail providers are not allowed.",
+            "bad_logo_domain" => "Enter a valid company domain (e.g. mybank.example). IP addresses, Punycode, and personal/ISP webmail providers are not allowed.",
             "logo_failed" => "Failed updating authorized logo domains.",
-            "bad_exception" => "Enter a valid email address (e.g. friend@gmail.com) or company domain (e.g. company.example). Bare personal domains, wildcards, IPs, and Punycode are not allowed.",
+            "bad_exception" => "Enter a valid email address (e.g. friend@gmail.com) or company domain (e.g. company.example). Bare personal/ISP domains, wildcards, IPs, and Punycode are not allowed.",
             "exc_failed" => "Failed updating trusted sender exceptions.",
+            "bad_blocked" => "Enter a valid email address (e.g. spammer@gmail.com) or company domain (e.g. spam-shop.example). Bare personal/ISP domains, wildcards, IPs, and Punycode are not allowed.",
+            "blk_failed" => "Failed updating blocked sender rules.",
             _ => "Failed removing the archive from disk.",
         };
         format!(r##"<div class="alert-banner warn">{}</div>"##, esc(msg))
@@ -766,7 +822,7 @@ async fn handle_upload_page(
     <input type="text" name="domain" class="domain-input" placeholder="Add company domain (e.g. mybank.example)" required autocomplete="off" spellcheck="false">
     <button type="submit" class="btn primary">Add domain</button>
   </form>
-  <p class="domain-note">In addition to built-in global companies, add regional or private domains here. Logos only load when messages pass DMARC/DKIM verification.</p>"##,
+  <p class="domain-note">In addition to built-in global companies (which require DMARC/DKIM verification), custom authorized domains display their icon on all non-spam mail from that domain.</p>"##,
         count = custom_domains.len(),
         csrf = esc(&state.csrf_token),
     );
@@ -857,6 +913,54 @@ async fn handle_upload_page(
     }
     exceptions_html.push_str("</section>");
 
+    let mut blocked_html = format!(
+        r##"<section class="surface files-card">
+  <div class="files-head">Blocked Senders — Global Rules ({count})</div>
+  <form method="post" action="/manage/blocked/add" class="domain-form">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <input type="text" name="pattern" class="domain-input" placeholder="Email (spammer@gmail.com) or company domain (spam-shop.example)" required autocomplete="off" spellcheck="false">
+    <button type="submit" class="btn danger-solid">Block sender</button>
+  </form>
+  <p class="domain-note">Always routes matching messages to Spam, blocks external media/attachments, and hides brand icons &mdash; regardless of DMARC/DKIM verification.</p>"##,
+        count = blocked_senders.len(),
+        csrf = esc(&state.csrf_token),
+    );
+    for pat in &blocked_senders {
+        let kind = if pat.contains('@') {
+            "Exact email block"
+        } else {
+            "Company domain block"
+        };
+        let blk_av = format!(
+            r##"<span class="avatar av-spam" aria-hidden="true">{svg}</span>"##,
+            svg = ICON_BAN,
+        );
+        blocked_html.push_str(&format!(
+            r##"<div class="file-row">
+  <div class="file-left">
+    {ic}
+    <div class="file-info">
+      <span class="file-name mono">{pat}</span>
+      <span class="file-meta">{kind}</span>
+    </div>
+  </div>
+  <div class="file-actions" style="width:auto">
+    <form method="post" action="/manage/blocked/delete" class="inline-form" data-confirm-remove="{pat}" data-confirm-meta="{kind}" data-confirm-title="Remove blocked sender?" data-confirm-desc="from Blocked Senders. Messages blocked only by this rule will return to Inbox." data-confirm-btn="Unblock sender">
+      <input type="hidden" name="_csrf" value="{csrf}">
+      <input type="hidden" name="pattern" value="{pat}">
+      <button type="submit" class="btn sm danger" title="Remove {pat}">{icon_trash}<span>Remove</span></button>
+    </form>
+  </div>
+</div>"##,
+            ic = blk_av,
+            pat = esc(pat),
+            kind = kind,
+            csrf = esc(&state.csrf_token),
+            icon_trash = ICON_TRASH,
+        ));
+    }
+    blocked_html.push_str("</section>");
+
     let content = format!(
         r##"<header class="topbar">
   <div class="topbar-title">
@@ -873,7 +977,8 @@ async fn handle_upload_page(
 <section class="surface">{widget}</section>
 {files_html}
 {logos_html}
-{exceptions_html}"##,
+{exceptions_html}
+{blocked_html}"##,
         page_heading = page_heading,
         page_sub = page_sub,
         reindex_btn = reindex_btn,
@@ -1081,6 +1186,43 @@ async fn handle_delete_spam_exception(
     match tokio::task::spawn_blocking(move || db::remove_spam_exception(&db_path, &pattern)).await {
         Ok(Ok(())) => Redirect::to("/manage?exc_removed=1").into_response(),
         _ => Redirect::to("/manage?err=exc_failed").into_response(),
+    }
+}
+
+async fn handle_add_blocked_sender(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SpamExceptionForm>,
+) -> Response {
+    if !verify_csrf_token(&state, &headers, Some(&form._csrf)) {
+        return (StatusCode::FORBIDDEN, "Invalid or missing CSRF token").into_response();
+    }
+    let Some(pattern) = brands::normalize_spam_exception(&form.pattern) else {
+        return Redirect::to("/manage?err=bad_blocked").into_response();
+    };
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::add_blocked_sender(&db_path, &pattern)).await {
+        Ok(Ok(_)) => Redirect::to("/manage?blk_added=1").into_response(),
+        _ => Redirect::to("/manage?err=blk_failed").into_response(),
+    }
+}
+
+async fn handle_delete_blocked_sender(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SpamExceptionForm>,
+) -> Response {
+    if !verify_csrf_token(&state, &headers, Some(&form._csrf)) {
+        return (StatusCode::FORBIDDEN, "Invalid or missing CSRF token").into_response();
+    }
+    let pattern = form.pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() {
+        return Redirect::to("/manage?err=bad_blocked").into_response();
+    }
+    let db_path = state.db_path.clone();
+    match tokio::task::spawn_blocking(move || db::remove_blocked_sender(&db_path, &pattern)).await {
+        Ok(Ok(())) => Redirect::to("/manage?blk_removed=1").into_response(),
+        _ => Redirect::to("/manage?err=blk_failed").into_response(),
     }
 }
 
@@ -1618,11 +1760,21 @@ async fn handle_list(
         String::new()
     };
 
+    let empty_trash_btn = if folder == "trash" && counts.trash > 0 {
+        format!(
+            r##"<button type="button" id="empty-trash-btn" class="btn sm danger" data-trash-count="{n}" title="Permanently delete all messages in Trash">{ic}<span>Empty Trash</span></button>"##,
+            n = counts.trash,
+            ic = ICON_TRASH,
+        )
+    } else {
+        String::new()
+    };
+
     let content = format!(
         r##"{chips_section}
 <div id="list-head" class="list-head" data-active-folder="{active_folder}">
   <div class="list-head-l">{select_all_btn}<h1>{heading}</h1></div>
-  <span class="count-sub">{total} messages</span>
+  <div class="list-head-r">{empty_trash_btn}<span class="count-sub">{total} messages</span></div>
 </div>
 {bulk_bar_html}
 <section class="surface list">{list_html}</section>
@@ -1631,6 +1783,7 @@ async fn handle_list(
         active_folder = esc(&folder),
         select_all_btn = select_all_btn,
         heading = heading,
+        empty_trash_btn = empty_trash_btn,
         total = total,
         bulk_bar_html = bulk_bar_html,
         list_html = list_html,
@@ -1862,9 +2015,8 @@ async fn handle_msg(
     let force_logo_domain = if is_flagged_spam || !state.fetch_logos {
         None
     } else {
-        brands::extract_sender_domain(&rendered.sender)
-            .and_then(|d| brands::extract_registrable_domain(&d))
-            .filter(|d| brands::is_valid_public_hostname(d))
+        brands::resolve_logo_root_domain(&rendered.sender)
+            .and_then(|d| brands::normalize_custom_logo_domain(&d))
     };
     let avatar_html = match force_logo_domain {
         Some(d) => format!(
@@ -1874,7 +2026,7 @@ async fn handle_msg(
             note = if loc.folder != "sent" && loc.auth_verified {
                 "Fetch this sender's site icon and remember it for all mail."
             } else {
-                "Sender not verified: icon is saved globally, but shown only on verified mail."
+                "Sender not verified: icon will be saved globally and shown on non-spam mail from this domain."
             },
         ),
         None => avatar_html,
@@ -2001,7 +2153,11 @@ async fn handle_msg(
             icon_trash = ICON_TRASH,
         )
     } else {
-        String::new()
+        format!(
+            r##"<button type="button" class="strip-btn danger" data-delete-id="{}" title="Delete permanently">{icon_trash}<span>Delete forever</span></button>"##,
+            loc.id,
+            icon_trash = ICON_TRASH,
+        )
     };
     let spam_more_item = if loc.folder != "spam" {
         format!(
@@ -2009,6 +2165,20 @@ async fn handle_msg(
             loc.id,
             icon_warn = ICON_WARN,
         )
+    } else {
+        String::new()
+    };
+    let block_more_item = if loc.folder != "sent" {
+        brands::extract_sender_email(&rendered.sender)
+            .map(|email| {
+                format!(
+                    r##"<button type="button" class="more-item" data-block-id="{id}" title="Always send {email} to Spam across the mailbox"><span class="more-left">{icon_ban}<span>Block sender</span></span></button>"##,
+                    id = loc.id,
+                    email = esc(&email),
+                    icon_ban = ICON_BAN,
+                )
+            })
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -2024,6 +2194,7 @@ async fn handle_msg(
   </div>
   <div id="more-actions-pop" class="more-pop" hidden>
     {spam_more_item}
+    {block_more_item}
     <button type="button" class="more-item" id="view-headers-btn" data-headers-id="{id}" aria-expanded="false" aria-controls="headers-panel">
       <span class="more-left">{icon_headers}<span>View headers</span></span><kbd class="kbd">h</kbd>
     </button>
@@ -2353,6 +2524,9 @@ async fn handle_logo(
     if !brands::is_valid_public_hostname(&domain) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if brands::is_personal_or_relay_domain(&domain) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let built_in_trusted = brands::is_trusted_company_domain(&domain);
     let custom_trusted = if built_in_trusted {
         false
@@ -2443,13 +2617,15 @@ async fn handle_logo(
 
 /// Desktop hover action: fetch a sender-domain icon on demand, ignoring the trust allowlist and
 /// cached misses. On success the domain is authorized globally (`custom_logo_domains`) and the icon
-/// cached, so verified mail from it shows the logo everywhere. SSRF/raster checks apply in `fetch_site_logo`.
+/// cached, so non-spam mail from it shows the logo everywhere. SSRF/raster checks apply in `fetch_site_logo`.
 async fn handle_logo_force(
     State(state): State<Arc<AppState>>,
     AxumPath(domain_raw): AxumPath<String>,
 ) -> Response {
-    let domain = domain_raw.trim().to_ascii_lowercase();
-    if !state.fetch_logos || !brands::is_valid_public_hostname(&domain) {
+    let Some(domain) = brands::normalize_custom_logo_domain(&domain_raw) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !state.fetch_logos {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let Some((mime, bytes)) = brands::fetch_site_logo(&domain, true).await else {
@@ -2598,6 +2774,7 @@ const ICON_ARCHIVE: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_CHECK: &str = r##"<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"##;
 const ICON_GLOBE: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##;
 const ICON_SHIELD_CHECK: &str = r##"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6L12 3Z"/><polyline points="9 12 11 14 15 10"/></svg>"##;
+const ICON_BAN: &str = r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>"##;
 const ICON_EYE: &str = r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 const ICON_EYE_OFF: &str = r##"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>"##;
 const ICON_AV_SPAM: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6L12 3Z"/><line x1="12" y1="8.5" x2="12" y2="12.5"/><line x1="12" y1="15.8" x2="12.01" y2="15.8"/></svg>"##;
@@ -2988,6 +3165,7 @@ html[data-theme="light"] .chip.active{color:#4338ca;border-color:rgba(79,70,229,
 .list-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding:0 2px;min-height:34px}
 .list-head[hidden],.bulk-bar[hidden]{display:none !important}
 .list-head-l{display:flex;align-items:center;gap:6px;min-width:0}
+.list-head-r{display:flex;align-items:center;gap:10px;flex-shrink:0}
 .list-head h1{margin:0;font-size:18px;font-weight:600;letter-spacing:-.025em}
 .bulk-bar{
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
@@ -3367,6 +3545,10 @@ html[data-theme="light"] .alert-banner.warn{color:#92400e}
 .strip-btn.on{color:#f59e0b;background:rgba(245,158,11,.1)}
 .strip-btn.on svg{fill:#f59e0b;stroke:#f59e0b}
 .strip-btn.open{background:var(--accent-soft);color:var(--text)}
+.strip-btn.danger{color:#fca5a5}
+.strip-btn.danger:hover{background:rgba(239,68,68,.14);color:#fecaca}
+html[data-theme="light"] .strip-btn.danger{color:#dc2626}
+html[data-theme="light"] .strip-btn.danger:hover{background:rgba(220,38,38,.08);color:#b91c1c}
 .strip-btn span{font-size:10px;font-weight:500;line-height:1;letter-spacing:.01em}
 .more-pop{
   position:absolute;top:48px;right:0;z-index:45;min-width:210px;max-width:calc(100vw - 24px);
@@ -4152,6 +4334,7 @@ const JS: &str = r##"
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
   };
   BATCH_ACTION_ICONS.unstar = BATCH_ACTION_ICONS.star;
+  BATCH_ACTION_ICONS.delete_forever = BATCH_ACTION_ICONS.trash;
 
   function getBatchActionSpecs(activeFolder, targetRows){
     const allStarred = targetRows.every(r => r.getAttribute('data-starred') === '1');
@@ -4176,17 +4359,15 @@ const JS: &str = r##"
     if (!allSpam) {
       specs.push({ action: 'spam', label: 'Spam', danger: false });
     }
-    if (!allTrash) {
+    if (allTrash) {
+      specs.push({ action: 'delete_forever', label: 'Delete forever', danger: true });
+    } else {
       specs.push({ action: 'trash', label: 'Delete', danger: true });
     }
     return specs;
   }
 
-  function runBatchAction(action, overrideIds, triggerContainer){
-    const rawIds = overrideIds ? Array.from(overrideIds) : Array.from(selectedIds);
-    const ids = rawIds.map(x => parseInt(x, 10)).filter(n => !isNaN(n));
-    if (!ids.length) return;
-    const btnWrap = triggerContainer || bulkActionsEl;
+  function execBatchAction(action, ids, btnWrap){
     if (btnWrap) {
       btnWrap.querySelectorAll('button').forEach(b => { b.disabled = true; });
     }
@@ -4200,6 +4381,27 @@ const JS: &str = r##"
     }).catch(() => {
       if (btnWrap) btnWrap.querySelectorAll('button').forEach(b => { b.disabled = false; });
     });
+  }
+
+  function runBatchAction(action, overrideIds, triggerContainer){
+    const rawIds = overrideIds ? Array.from(overrideIds) : Array.from(selectedIds);
+    const ids = rawIds.map(x => parseInt(x, 10)).filter(n => !isNaN(n));
+    if (!ids.length) return;
+    const btnWrap = triggerContainer || bulkActionsEl;
+    if (action === 'delete_forever') {
+      closeRowContextMenu(false);
+      const label = ids.length === 1 ? '1 trashed message' : (ids.length + ' trashed messages');
+      openConfirmModal({
+        title: 'Delete forever?',
+        name: label,
+        meta: 'Permanent deletion (Trash only)',
+        desc: 'permanently from Trash and search index (cannot be undone, even after reindex).',
+        btn: 'Delete forever',
+        onConfirm: () => execBatchAction(action, ids, btnWrap)
+      });
+      return;
+    }
+    execBatchAction(action, ids, btnWrap);
   }
 
   function renderBatchButtons(container, specs, baseCls, roleAttr, targetIds){
@@ -4430,7 +4632,25 @@ const JS: &str = r##"
     });
   });
 
-  // Desktop hover popover: force-load the sender's site icon (view-only, not persisted)
+  // One-click global block rule for senders (moves all non-trashed mail from sender to Spam)
+  document.querySelectorAll('[data-block-id]').forEach(btn => {
+    btn.addEventListener('click', function(){
+      const id = btn.getAttribute('data-block-id');
+      btn.disabled = true;
+      fetch('/api/block-sender/' + id, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrfToken }
+      }).then(r => {
+        if (r.ok) {
+          window.location.href = '/msg/' + id + '?folder=spam';
+        } else {
+          btn.disabled = false;
+        }
+      }).catch(() => { btn.disabled = false; });
+    });
+  });
+
+  // Desktop hover popover: force-load and authorize the sender's site icon globally
   document.querySelectorAll('[data-force-logo]').forEach(btn => {
     btn.addEventListener('click', function(){
       const dom = btn.getAttribute('data-force-logo');
@@ -4703,26 +4923,99 @@ const JS: &str = r##"
   const rmConfirm = document.getElementById('rm-confirm');
   const rmConfirmLabel = document.getElementById('rm-confirm-label');
   let pendingRemoveForm = null;
+  let pendingRemoveAction = null;
 
   function closeRemoveModal(){
     if (rmModal) rmModal.hidden = true;
     pendingRemoveForm = null;
+    pendingRemoveAction = null;
+  }
+
+  function openConfirmModal(opts){
+    if (!rmModal) {
+      if (opts && opts.onConfirm) opts.onConfirm();
+      return;
+    }
+    pendingRemoveForm = opts.form || null;
+    pendingRemoveAction = opts.onConfirm || null;
+    if (rmTitle) rmTitle.textContent = opts.title || 'Remove archive?';
+    if (rmName) rmName.textContent = opts.name || '';
+    if (rmMeta) rmMeta.textContent = opts.meta || '';
+    if (rmDescSuffix) rmDescSuffix.textContent = opts.desc || '';
+    if (rmConfirmLabel) rmConfirmLabel.textContent = opts.btn || 'Remove';
+    rmModal.hidden = false;
+    if (rmCancel) rmCancel.focus();
   }
 
   document.querySelectorAll('[data-confirm-remove]').forEach(function(form){
     form.addEventListener('submit', function(e){
       if (!rmModal) return;
       e.preventDefault();
-      pendingRemoveForm = form;
-      if (rmTitle) rmTitle.textContent = form.getAttribute('data-confirm-title') || 'Remove archive?';
-      if (rmName) rmName.textContent = form.getAttribute('data-confirm-remove') || 'archive.mbox';
-      if (rmMeta) rmMeta.textContent = form.getAttribute('data-confirm-meta') || '';
-      if (rmDescSuffix) rmDescSuffix.textContent = form.getAttribute('data-confirm-desc') || 'from storage and remove its messages from the index.';
-      if (rmConfirmLabel) rmConfirmLabel.textContent = form.getAttribute('data-confirm-btn') || 'Remove .mbox';
-      rmModal.hidden = false;
-      if (rmCancel) rmCancel.focus();
+      openConfirmModal({
+        form: form,
+        title: form.getAttribute('data-confirm-title') || 'Remove archive?',
+        name: form.getAttribute('data-confirm-remove') || 'archive.mbox',
+        meta: form.getAttribute('data-confirm-meta') || '',
+        desc: form.getAttribute('data-confirm-desc') || 'from storage and remove its messages from the index.',
+        btn: form.getAttribute('data-confirm-btn') || 'Remove .mbox'
+      });
     });
   });
+
+  // Permanent deletion of a single trashed message (Trash view only)
+  document.querySelectorAll('[data-delete-id]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      const id = btn.getAttribute('data-delete-id');
+      if (!id) return;
+      openConfirmModal({
+        title: 'Delete message forever?',
+        name: 'this trashed message',
+        meta: 'Permanent deletion (Trash only)',
+        desc: 'permanently from Trash and search index (cannot be undone, even after reindex).',
+        btn: 'Delete forever',
+        onConfirm: function(){
+          btn.disabled = true;
+          fetch('/api/delete/' + id, {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': csrfToken }
+          }).then(r => {
+            if (r.ok) {
+              const back = document.getElementById('back-link');
+              window.location.href = back ? back.getAttribute('href') : '/?folder=trash';
+            } else {
+              btn.disabled = false;
+            }
+          }).catch(() => { btn.disabled = false; });
+        }
+      });
+    });
+  });
+
+  // Empty Trash button in Trash folder header
+  const emptyTrashBtn = document.getElementById('empty-trash-btn');
+  if (emptyTrashBtn) {
+    emptyTrashBtn.addEventListener('click', function(){
+      const n = parseInt(emptyTrashBtn.getAttribute('data-trash-count') || '0', 10) || 0;
+      const label = n === 1 ? '1 message in Trash' : ('all ' + n + ' messages in Trash');
+      openConfirmModal({
+        title: 'Empty Trash?',
+        name: label,
+        meta: 'Permanent deletion (Trash only)',
+        desc: 'permanently from Trash and search index (cannot be undone, even after reindex).',
+        btn: 'Empty Trash',
+        onConfirm: function(){
+          emptyTrashBtn.disabled = true;
+          fetch('/api/empty-trash', {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': csrfToken }
+          }).then(r => {
+            if (r.ok) window.location.reload();
+            else emptyTrashBtn.disabled = false;
+          }).catch(() => { emptyTrashBtn.disabled = false; });
+        }
+      });
+    });
+  }
 
   if (rmCancel) rmCancel.addEventListener('click', closeRemoveModal);
   if (rmModal) {
@@ -4731,8 +5024,10 @@ const JS: &str = r##"
   if (rmConfirm) {
     rmConfirm.addEventListener('click', function(){
       const target = pendingRemoveForm;
+      const action = pendingRemoveAction;
       closeRemoveModal();
       if (target) target.submit();
+      else if (action) action();
     });
   }
 
@@ -6147,7 +6442,16 @@ mod tests {
             "Message-ID: <fl1@unknown-shop.example>\r\n",
             "Date: Wed, 30 Dec 2026 10:00:00 +0100\r\n",
             "\r\n",
-            "Body\r\n"
+            "Body\r\n",
+            "From MAILER-DAEMON Fri Dec 30 10:01:00 2026\r\n",
+            "Delivered-To: user@example.com\r\n",
+            "From: Alice <alice@orange.fr>\r\n",
+            "To: user@example.com\r\n",
+            "Subject: Personal\r\n",
+            "Message-ID: <fl2@orange.fr>\r\n",
+            "Date: Wed, 30 Dec 2026 10:01:00 +0100\r\n",
+            "\r\n",
+            "Hi\r\n"
         );
         std::fs::write(mbox_dir.join("f.mbox"), mbox_content).unwrap();
         db::rebuild_index(&db_path, &[mbox_dir.clone(), upload_dir.clone()]).unwrap();
@@ -6164,7 +6468,23 @@ mod tests {
             })
         };
         let (rows, _) = db::list_messages(&db_path, "all", "", 1, 10).unwrap();
-        let id = rows[0].id;
+        let id = rows.iter().find(|r| r.sender.contains("unknown-shop.example")).unwrap().id;
+        let isp_id = rows.iter().find(|r| r.sender.contains("orange.fr")).unwrap().id;
+
+        let isp_html = String::from_utf8(
+            to_bytes(
+                handle_msg(State(mk(true)), AxumPath(isp_id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(!isp_html.contains("class=\"av-pop\""));
+        assert!(!isp_html.contains("data-force-logo=\""));
 
         let html = String::from_utf8(
             to_bytes(
@@ -6180,6 +6500,37 @@ mod tests {
         .unwrap();
         assert!(html.contains("data-force-logo=\"unknown-shop.example\""));
         assert!(html.contains("class=\"av-pop\""));
+        assert!(!html.contains("/api/logo/unknown-shop.example"));
+
+        // Once authorized (as handle_logo_force does), unverified non-spam mail persists the icon after refresh
+        db::add_custom_logo_domain(&db_path, "unknown-shop.example").unwrap();
+        let refreshed = String::from_utf8(
+            to_bytes(
+                handle_msg(State(mk(true)), AxumPath(id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(refreshed.contains("src=\"/api/logo/unknown-shop.example\""));
+
+        let list_html = String::from_utf8(
+            to_bytes(
+                handle_list(State(mk(true)), Query(ListParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(list_html.contains("src=\"/api/logo/unknown-shop.example\""));
 
         let off = String::from_utf8(
             to_bytes(
@@ -6197,9 +6548,121 @@ mod tests {
 
         let bad = handle_logo_force(State(mk(true)), AxumPath("127.0.0.1".to_string())).await;
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        for isp in ["gmail.com", "orange.fr", "mail.orange.fr", "free.fr", "sfr.fr", "wanadoo.fr", "bbox.fr", "comcast.net"] {
+            let rej = handle_logo_force(State(mk(true)), AxumPath(isp.to_string())).await;
+            assert_eq!(rej.status(), StatusCode::BAD_REQUEST, "expected 400 for {isp}");
+            let logo_rej = handle_logo(State(mk(true)), AxumPath(isp.to_string())).await;
+            assert_eq!(logo_rej.status(), StatusCode::FORBIDDEN, "expected 403 for {isp}");
+        }
+        assert!(!db::is_custom_logo_domain(&db_path, "orange.fr").unwrap());
+        assert!(!db::is_custom_logo_domain(&db_path, "mail.orange.fr").unwrap());
         let disabled =
             handle_logo_force(State(mk(false)), AxumPath("unknown-shop.example".to_string())).await;
         assert_eq!(disabled.status(), StatusCode::BAD_REQUEST);
+
+        assert!(isp_html.contains("data-block-id="));
+
+        // Block sender globally -> /api/block-sender/:id -> moves to Spam, visible on /manage -> remove restores Inbox
+        let blk_resp = handle_block_sender(State(mk(true)), AxumPath(id)).await;
+        assert_eq!(blk_resp.status(), StatusCode::OK);
+        assert_eq!(db::list_blocked_senders(&db_path).unwrap(), vec!["news@unknown-shop.example"]);
+        assert_eq!(db::get_message_location(&db_path, id).unwrap().unwrap().folder, "spam");
+        assert!(db::get_message_location(&db_path, id).unwrap().unwrap().is_spam);
+
+        let manage_blk = String::from_utf8(
+            to_bytes(
+                handle_upload_page(State(mk(true)), Query(UploadParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(manage_blk.contains("Blocked Senders — Global Rules (1)"));
+        assert!(manage_blk.contains("news@unknown-shop.example"));
+
+        // Reject bare personal/ISP domain on /manage/blocked/add
+        let state_ref = mk(true);
+        let mut csrf_hdrs = HeaderMap::new();
+        csrf_hdrs.insert("x-csrf-token", HeaderValue::from_str(&state_ref.csrf_token).unwrap());
+        let bad_blk = handle_add_blocked_sender(
+            State(state_ref.clone()),
+            csrf_hdrs.clone(),
+            Form(SpamExceptionForm {
+                pattern: "orange.fr".to_string(),
+                _csrf: state_ref.csrf_token.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_blk.headers().get(header::LOCATION).unwrap(), "/manage?err=bad_blocked");
+
+        // Unblock restores message to Inbox
+        let unblk = handle_delete_blocked_sender(
+            State(state_ref.clone()),
+            csrf_hdrs,
+            Form(SpamExceptionForm {
+                pattern: "news@unknown-shop.example".to_string(),
+                _csrf: state_ref.csrf_token.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(unblk.headers().get(header::LOCATION).unwrap(), "/manage?blk_removed=1");
+        assert!(db::list_blocked_senders(&db_path).unwrap().is_empty());
+        assert_eq!(db::get_message_location(&db_path, id).unwrap().unwrap().folder, "inbox");
+
+        // Permanent deletion is strictly allowed only in Trash
+        let del_inbox = handle_delete_message(State(state_ref.clone()), AxumPath(id)).await;
+        assert_eq!(del_inbox.status(), StatusCode::BAD_REQUEST);
+        assert!(!html.contains("data-delete-id=\""));
+
+        // Move to Trash -> message view shows Delete forever, Trash list shows Empty Trash
+        db::set_folder_override(&db_path, id, "trash").unwrap();
+        let trashed_msg = String::from_utf8(
+            to_bytes(
+                handle_msg(State(state_ref.clone()), AxumPath(id), Query(MsgParams::default()))
+                    .await
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(trashed_msg.contains(&format!("data-delete-id=\"{id}\"")));
+
+        let trash_list = String::from_utf8(
+            to_bytes(
+                handle_list(
+                    State(state_ref.clone()),
+                    Query(ListParams {
+                        folder: Some("trash".to_string()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(trash_list.contains("id=\"empty-trash-btn\""));
+
+        let del_trashed = handle_delete_message(State(state_ref.clone()), AxumPath(id)).await;
+        assert_eq!(del_trashed.status(), StatusCode::OK);
+        assert!(db::get_message_location(&db_path, id).unwrap().is_none());
+
+        // Empty Trash works and clears Trash
+        db::set_folder_override(&db_path, isp_id, "trash").unwrap();
+        let emptied = handle_empty_trash(State(state_ref.clone())).await;
+        assert_eq!(emptied.status(), StatusCode::OK);
+        assert_eq!(db::get_counts(&db_path).unwrap().trash, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
