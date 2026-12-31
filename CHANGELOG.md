@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/Revine-dev/mbox-webmail/compare/mbox-webmail-v0.3.0...mbox-webmail-v0.4.0) (2026-12-31)
+
+
+### Features
+
+* add global blocked senders, permanent trash deletion, and expanded personal domain filtering ([e189be2](https://github.com/Revine-dev/mbox-webmail/commit/e189be2eeafd61e420b1d1f593b9c053e767de65))
+
 ## [0.3.0](https://github.com/Revine-dev/mbox-webmail/compare/mbox-webmail-v0.2.0...mbox-webmail-v0.3.0) (2026-12-30)
 
 
